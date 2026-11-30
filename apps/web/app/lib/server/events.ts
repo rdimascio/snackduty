@@ -66,13 +66,9 @@ import type {
   CoordinationResult,
   CoordinationServices,
 } from "./coordination-contracts";
-import { dutySlots, newDutySlotRow, projectedDutySlot } from "./duties";
+import { dutySlots, newDutySlotRow, projectDutySlot, projectedDutySlot } from "./duties";
 import { errorChain } from "./error-chain";
-import {
-  EVENT_CREATION_RECEIPTS_REQUEST_INDEX,
-  EVENT_CREATION_RECEIPTS_TABLE,
-  eventCreationReceipts,
-} from "./event-creation-receipts";
+import { eventCreationReceipts } from "./event-creation-receipts";
 import { instantFromWallTime, isValidTimeZone, scheduleDates } from "./event-time";
 import { authenticatedAdult, people } from "./identity";
 import {
@@ -107,9 +103,6 @@ export const eventAttendance = defineTable("event_attendance", {
   updatedAt: text("updated_at").notNull(),
 });
 
-const EVENT_OCCURRENCES_TABLE = "event_occurrences";
-const EVENT_OCCURRENCES_SERIES_DATE_INDEX = "event_occurrences_series_local_date_idx";
-
 export const createEvents: MigrationEntry = {
   version: "007_create_events",
   migration: {
@@ -119,7 +112,7 @@ export const createEvents: MigrationEntry = {
       await schema.execute(createTableSql(eventAttendance, schema.dialect));
       await schema.execute("CREATE INDEX event_series_team_id_idx ON event_series (team_id)");
       await schema.execute(
-        `CREATE UNIQUE INDEX ${EVENT_OCCURRENCES_SERIES_DATE_INDEX} ON ${EVENT_OCCURRENCES_TABLE} (series_id, local_date)`,
+        "CREATE UNIQUE INDEX event_occurrences_series_local_date_idx ON event_occurrences (series_id, local_date)",
       );
       await schema.execute(
         "CREATE INDEX event_occurrences_team_starts_idx ON event_occurrences (team_id, starts_at_utc)",
@@ -424,6 +417,10 @@ function isUniqueViolation(error: unknown, table: string, index: string): boolea
 }
 
 const POSTGRES_UNIQUE_VIOLATION = "23505";
+const EVENT_CREATION_RECEIPTS_TABLE = "event_creation_receipts";
+const EVENT_CREATION_RECEIPTS_REQUEST_INDEX = "event_creation_receipts_request_idx";
+const EVENT_OCCURRENCES_TABLE = "event_occurrences";
+const EVENT_OCCURRENCES_SERIES_DATE_INDEX = "event_occurrences_series_local_date_idx";
 
 /** A batch that tried to write a second receipt for one request key; nothing was written. */
 function isDuplicateReceipt(error: unknown): boolean {
@@ -643,8 +640,7 @@ async function writeEventCreate(
     value: createEventResponseSchema.parse({
       series: projectEventSeries(series),
       occurrences: occurrences.map(projectEventOccurrence),
-      dutySlots:
-        duty === undefined ? [] : [await projectedDutySlot(db, teamId, duty.occurrenceId, duty.id)],
+      dutySlots: duty === undefined ? [] : [projectDutySlot(duty, undefined)],
     }),
   };
 }
@@ -758,7 +754,8 @@ interface OccurrenceExpectation {
 
 interface ReconcilePlan {
   readonly writes: readonly BatchQuery<unknown>[];
-  readonly written: readonly OccurrenceExpectation[];
+  readonly pinned: readonly OccurrenceExpectation[];
+  readonly occurrences: readonly OccurrenceRow[];
   readonly occurrenceCount: number;
 }
 
@@ -797,7 +794,8 @@ function reconcilePlan(
   const existingByDate = new Map(existing.map((row) => [row.localDate, row] as const));
   const kept = new Set(dates);
   const writes: BatchQuery<unknown>[] = [];
-  const written: OccurrenceExpectation[] = [];
+  const pinned: OccurrenceExpectation[] = [];
+  const after = new Map(existing.map((row) => [row.id, row] as const));
   let inserted = 0;
 
   for (const localDate of dates) {
@@ -805,7 +803,8 @@ function reconcilePlan(
     if (row === undefined) {
       const added = newOccurrenceRow(series, schedule, localDate, now);
       writes.push(db.insert(eventOccurrences).values(added));
-      written.push(added);
+      pinned.push(added);
+      after.set(added.id, added);
       inserted += 1;
       continue;
     }
@@ -822,19 +821,23 @@ function reconcilePlan(
         })
         .where(occurrenceAsRead(row)),
     );
-    written.push({
-      id: row.id,
-      status: reinstate ? "scheduled" : row.status,
-      cancelledReason: reinstate ? null : row.cancelledReason,
+    const moved: OccurrenceRow = {
+      ...row,
       startsAtUtc,
       durationMinutes: schedule.durationMinutes,
-    });
+      ...(reinstate ? { status: "scheduled", cancelledReason: null, cancelledAt: null } : {}),
+      updatedAt: now,
+    };
+    pinned.push(moved);
+    after.set(moved.id, moved);
   }
 
   for (const row of existing) {
     if (kept.has(row.localDate)) continue;
-    if (row.status === "cancelled") continue;
-    if (row.startsAtUtc <= now) continue;
+    if (row.status === "cancelled" || row.startsAtUtc <= now) {
+      pinned.push(row);
+      continue;
+    }
 
     writes.push(
       db
@@ -847,16 +850,22 @@ function reconcilePlan(
         })
         .where(occurrenceAsRead(row)),
     );
-    written.push({
-      id: row.id,
+    const dropped: OccurrenceRow = {
+      ...row,
       status: "cancelled",
       cancelledReason: RESCHEDULE_CANCEL_REASON,
-      startsAtUtc: row.startsAtUtc,
-      durationMinutes: row.durationMinutes,
-    });
+      cancelledAt: now,
+      updatedAt: now,
+    };
+    pinned.push(dropped);
+    after.set(dropped.id, dropped);
   }
 
-  return { writes, written, occurrenceCount: existing.length + inserted };
+  const occurrences = [...after.values()].toSorted(
+    (left, right) =>
+      left.localDate.localeCompare(right.localDate) || left.id.localeCompare(right.id),
+  );
+  return { writes, pinned, occurrences, occurrenceCount: existing.length + inserted };
 }
 
 function allOf(guards: readonly SqlGuard[]): SqlGuard {
@@ -911,7 +920,7 @@ function reconcileStateChecks(series: SeriesRow, plan: ReconcilePlan): BatchQuer
   ]);
   return [
     abortUnless(seriesUnchanged),
-    ...chunked(plan.written, OCCURRENCE_CHECKS_PER_STATEMENT).map((rows) =>
+    ...chunked(plan.pinned, OCCURRENCE_CHECKS_PER_STATEMENT).map((rows) =>
       abortUnless(allOf(rows.map(occurrenceIs))),
     ),
   ];
@@ -945,23 +954,21 @@ async function writeSeriesEdit(
   input: z.infer<typeof eventSeriesInputSchema>,
   dates: readonly string[],
   now: string,
-): Promise<true | typeof STATE_CHANGED> {
+): Promise<{ series: SeriesRow; occurrences: readonly OccurrenceRow[] } | typeof STATE_CHANGED> {
   const { series } = authorized;
   const existing = await seriesOccurrenceRows(db, series.id);
   const plan = reconcilePlan(db, series, input.schedule, dates, existing, now);
+  const edited = {
+    title: input.title,
+    kind: input.kind,
+    location: input.location ?? null,
+    notes: input.notes ?? null,
+    ...scheduleColumns(input.schedule),
+    updatedAt: now,
+  };
   try {
     await runGuardedBatch(db, proofGuard(...authorized.proofs), [
-      db
-        .update(eventSeries)
-        .set({
-          title: input.title,
-          kind: input.kind,
-          location: input.location ?? null,
-          notes: input.notes ?? null,
-          ...scheduleColumns(input.schedule),
-          updatedAt: now,
-        })
-        .where(eq(eventSeries.id, series.id)),
+      db.update(eventSeries).set(edited).where(eq(eventSeries.id, series.id)),
       ...plan.writes,
       ...reconcileStateChecks(series, plan),
     ]);
@@ -971,7 +978,7 @@ async function writeSeriesEdit(
     }
     throw error;
   }
-  return true;
+  return { series: { ...series, ...edited }, occurrences: plan.occurrences };
 }
 
 const seriesChanged = {
@@ -1007,13 +1014,9 @@ async function updateSeries(
     const written = await writeSeriesEdit(db, authorized, input, materialized.dates, now);
     if (written === STATE_CHANGED) continue;
 
-    const seriesId = authorized.series.id;
-    const updated = await db.select().from(eventSeries).where(eq(eventSeries.id, seriesId)).get();
-    if (updated === undefined) throw new Error("Event series disappeared during update.");
-    const occurrences = await seriesOccurrenceRows(db, seriesId);
     return c.json({
-      series: projectEventSeries(updated),
-      occurrences: occurrences.map((row) => projectEventOccurrence(row)),
+      series: projectEventSeries(written.series),
+      occurrences: written.occurrences.map((row) => projectEventOccurrence(row)),
     });
   }
   return c.json(seriesChanged, 409);

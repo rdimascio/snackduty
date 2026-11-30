@@ -47,6 +47,9 @@ export function failureMessage(reply: ApiReply): string {
     if (code === "event_occurrence_unavailable") {
       return "Snack duty needs an event that has not started yet.";
     }
+    if (code === "event_series_changed") {
+      return "Someone else changed this event. Reload the page and try again.";
+    }
     return "This event can no longer accept changes.";
   }
   if (reply.status === 422 && typeof error === "string" && typeof code === "string") return error;

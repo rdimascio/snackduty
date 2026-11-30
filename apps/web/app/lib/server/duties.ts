@@ -246,7 +246,7 @@ async function activeTeamAdult(tx: Db, teamId: string, personId: string) {
   return access === undefined ? undefined : { person, proof: access.proof };
 }
 
-function projectDutySlot(
+export function projectDutySlot(
   row: NonNullable<DutySlotRow>,
   assignee: { id: string; displayName: string } | undefined,
 ) {

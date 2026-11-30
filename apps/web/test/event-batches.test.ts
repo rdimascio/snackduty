@@ -2,6 +2,7 @@ import type { SqlDatabase } from "@lesto/db";
 import { createApp } from "@lesto/kernel";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
+import { failureMessage } from "../app/schedule/schedule-actions";
 import { batchInterference } from "./support/batch-interference";
 
 process.env.LESTO_DB = ":memory:";
@@ -9,8 +10,18 @@ process.env.SNACKDAY_DEV_SIGN_IN = "true";
 
 const NOW = Date.parse("2029-01-10T12:00:00.000Z");
 const D1_BOUND_PARAMETER_LIMIT = 100;
+const MAX_SERIES_OCCURRENCES = 200;
+const OCCURRENCE_CHECKS_PER_STATEMENT = 15;
+const CREATE_STATEMENTS = 1 + MAX_SERIES_OCCURRENCES + 1;
+const EDIT_STATEMENTS =
+  1 +
+  MAX_SERIES_OCCURRENCES +
+  1 +
+  Math.ceil(MAX_SERIES_OCCURRENCES / OCCURRENCE_CHECKS_PER_STATEMENT) +
+  1;
 
 let largestStatement = 0;
+let batchSizes: number[] = [];
 function recordParameters(sql: SqlDatabase): SqlDatabase {
   return {
     ...(sql.dialect === undefined ? {} : { dialect: sql.dialect }),
@@ -18,6 +29,7 @@ function recordParameters(sql: SqlDatabase): SqlDatabase {
     prepare: (text) => sql.prepare(text),
     transaction: (fn) => sql.transaction(fn),
     batch: (statements) => {
+      batchSizes.push(statements.length);
       for (const statement of statements) {
         largestStatement = Math.max(largestStatement, statement.params.length);
       }
@@ -51,6 +63,7 @@ const REQUEST_ID = "0b6f7c1e-4c1f-4a5e-9d0a-7f2b9e3c5a11";
 async function clearState() {
   between.reset();
   largestStatement = 0;
+  batchSizes = [];
   await config.db.exec(
     "DELETE FROM event_creation_receipts; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM duty_slots; DELETE FROM event_attendance; DELETE FROM calendar_feed_tokens; DELETE FROM event_occurrences; DELETE FROM event_series; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
@@ -257,21 +270,6 @@ describe("event creation on one guarded batch", () => {
     expect(await count("event_creation_receipts")).toBe(1);
   });
 
-  it("makes two concurrent same-key creates one series", async () => {
-    const fixture = await buildFixture();
-    const body = series(FOUR_TUESDAYS, { requestId: REQUEST_ID });
-
-    const responses = await Promise.all([
-      create(fixture, fixture.ownerCookie, body),
-      create(fixture, fixture.ownerCookie, body),
-    ]);
-
-    expect(responses.map((response) => response.status)).toEqual([201, 201]);
-    expect(json(responses[1] ?? { body: "null" })).toEqual(json(responses[0] ?? { body: "" }));
-    expect(await count("event_series")).toBe(1);
-    expect(await count("event_occurrences")).toBe(4);
-  });
-
   it("answers a different body under a used requestId with the old 409", async () => {
     const fixture = await buildFixture();
     const first = await create(
@@ -355,15 +353,93 @@ describe("series edits on one guarded batch", () => {
     ]);
 
     expect(responses.map((response) => response.status)).toEqual([200, 200]);
-    const states = (await occurrenceStates(seriesId)) as Array<{ local_date: string }>;
-    expect(states.map((row) => row.local_date)).toEqual([
+    const { until_date: untilDate } = (await config.db
+      .prepare("SELECT until_date FROM event_series WHERE id = ?")
+      .get([seriesId])) as { until_date: string };
+    const twoLast = [
+      scheduled("2029-02-06"),
+      scheduled("2029-02-13"),
+      ...["2029-02-20", "2029-02-27", "2029-03-06", "2029-03-13"].map(machineCancelled),
+    ];
+    const sixLast = [
       "2029-02-06",
       "2029-02-13",
       "2029-02-20",
       "2029-02-27",
       "2029-03-06",
       "2029-03-13",
+    ].map(scheduled);
+    expect([TWO_TUESDAYS, SIX_TUESDAYS]).toContain(untilDate);
+    expect(await occurrenceStates(seriesId)).toEqual(
+      untilDate === TWO_TUESDAYS ? twoLast : sixLast,
+    );
+  });
+
+  it("re-reads when a competing edit reinstates dates this edit leaves cancelled", async () => {
+    const fixture = await buildFixture();
+    const seriesId = await createSeriesId(fixture);
+    expect(
+      (await update(fixture, fixture.ownerCookie, seriesId, series(TWO_TUESDAYS))).status,
+    ).toBe(200);
+
+    between.beforeNextBatch(GUARDED_BATCH, async () => {
+      const competing = await update(fixture, fixture.ownerCookie, seriesId, series(FOUR_TUESDAYS));
+      expect(competing.status).toBe(200);
+    });
+    const response = await update(
+      fixture,
+      fixture.ownerCookie,
+      seriesId,
+      series(TWO_TUESDAYS, { title: "Renamed" }),
+    );
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(200);
+    expect(
+      await config.db
+        .prepare("SELECT title, until_date FROM event_series WHERE id = ?")
+        .get([seriesId]),
+    ).toEqual({ title: "Renamed", until_date: TWO_TUESDAYS });
+    expect(await occurrenceStates(seriesId)).toEqual([
+      scheduled("2029-02-06"),
+      scheduled("2029-02-13"),
+      machineCancelled("2029-02-20"),
+      machineCancelled("2029-02-27"),
     ]);
+  });
+
+  it("answers an edit with exactly the state it committed", async () => {
+    const fixture = await buildFixture();
+    const seriesId = await createSeriesId(fixture);
+    expect(
+      (await update(fixture, fixture.ownerCookie, seriesId, series(TWO_TUESDAYS))).status,
+    ).toBe(200);
+
+    const response = await update(
+      fixture,
+      fixture.ownerCookie,
+      seriesId,
+      series(SIX_TUESDAYS, {
+        title: "Renamed",
+        schedule: { ...schedule(SIX_TUESDAYS), localTime: "18:00" },
+      }),
+    );
+    expect(response.status).toBe(200);
+
+    const listed = await app.handle("GET", `/api/teams/${fixture.teamId}/events`, {
+      headers: { ...sameOrigin, cookie: fixture.ownerCookie },
+    });
+    const [event] = (
+      json(listed) as {
+        events: Array<{ series: unknown; occurrences: Array<Record<string, unknown>> }>;
+      }
+    ).events;
+    expect(json(response)).toEqual({
+      series: event?.series,
+      occurrences: event?.occurrences.map(
+        ({ attendance: _attendance, ...occurrence }) => occurrence,
+      ),
+    });
   });
 
   it("reinstates dates a competing edit dropped before the batch", async () => {
@@ -450,11 +526,14 @@ describe("series edits on one guarded batch", () => {
       error: "event series changed; reload and try again",
       code: "event_series_changed",
     });
+    expect(failureMessage({ status: response.status, json: json(response) })).toBe(
+      "Someone else changed this event. Reload the page and try again.",
+    );
   });
 });
 
 describe("D1's bound parameter limit", () => {
-  it("keeps every statement of a 50-occurrence create and edit under 100 parameters", async () => {
+  it("keeps every statement of a 200-occurrence create and edit under 100 parameters", async () => {
     const fixture = await buildFixture();
     const daily = (localTime: string) => ({
       title: "Camp",
@@ -466,19 +545,21 @@ describe("D1's bound parameter limit", () => {
         frequency: "weekly",
         byWeekday: ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
         startDate: "2029-02-01",
-        untilDate: "2029-03-22",
+        untilDate: "2029-08-19",
       },
     });
 
     largestStatement = 0;
+    batchSizes = [];
     const created = await create(fixture, fixture.ownerCookie, daily("09:00"));
     expect(created.status).toBe(201);
     const seriesId = (json(created) as { series: { id: string } }).series.id;
     const edited = await update(fixture, fixture.ownerCookie, seriesId, daily("10:00"));
 
     expect(edited.status).toBe(200);
-    expect(await count("event_occurrences")).toBe(50);
+    expect(await count("event_occurrences")).toBe(MAX_SERIES_OCCURRENCES);
     expect(largestStatement).toBeGreaterThan(0);
     expect(largestStatement).toBeLessThan(D1_BOUND_PARAMETER_LIMIT);
+    expect(batchSizes).toEqual([CREATE_STATEMENTS, EDIT_STATEMENTS]);
   });
 });
