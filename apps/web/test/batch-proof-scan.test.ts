@@ -38,7 +38,6 @@ const REMAINING_TRANSACTIONS: Readonly<Record<string, number>> = {
   "lib/server/calendar-feeds.ts": 2,
   "lib/server/email-sign-in.ts": 2,
   "lib/server/erasure.ts": 2,
-  "lib/server/events.ts": 2,
   "lib/server/identity.ts": 1,
   "lib/server/invitation-outbox.ts": 1,
   "lib/server/invitations.ts": 4,

@@ -324,6 +324,8 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
         snackDuty: { label: "Bring fruit", instructions: "Synthetic fixture" },
       },
     };
+    // Reads pass the lock; each create's batch waits at its first insert, after
+    // both have read that no receipt exists. The receipt index then decides.
     const events = await race(
       runtime,
       team.id,
@@ -331,6 +333,7 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
         (app) => () =>
           createCoordinationOperations({ db: app.db, clock }).createEvent(actor, input),
       ),
+      "LOCK TABLE event_series IN EXCLUSIVE MODE",
     );
     expect(events[0]?.ok).toBe(true);
     expect(events[1]).toEqual(events[0]);
@@ -472,6 +475,99 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
       { indexname: "guardian_relationships_active_guardian_name_key_idx" },
       { indexname: "memberships_active_child_identity_key_idx" },
     ]);
+  }, 30_000);
+
+  it("edits a series in one guarded batch and keeps concurrent edits equal to a serial order", async () => {
+    const runtime = await boot();
+    const peer = await boot();
+    const owner = await adult(runtime, "series_editor");
+    const created = await runtime.app.handle("POST", "/api/teams", {
+      headers: headers(owner),
+      body: { name: "Postgres series edits" },
+    });
+    expect(created.status).toBe(201);
+    const { team } = z.object({ team: entity }).parse(JSON.parse(created.body));
+    const seasonResponse = await runtime.app.handle("POST", `/api/teams/${team.id}/seasons`, {
+      headers: headers(owner),
+      body: { label: "2029", startDate: "2029-01-01", endDate: "2029-12-31", timeZone: "UTC" },
+    });
+    expect(seasonResponse.status).toBe(201);
+    const { season } = z.object({ season: entity }).parse(JSON.parse(seasonResponse.body));
+    const tuesdaysUntil = (untilDate: string) => ({
+      title: "Practice",
+      kind: "practice",
+      schedule: {
+        timeZone: "UTC",
+        localTime: "17:00",
+        durationMinutes: 60,
+        frequency: "weekly",
+        byWeekday: ["tuesday"],
+        startDate: "2029-02-06",
+        untilDate,
+      },
+    });
+    const seriesResponse = await runtime.app.handle(
+      "POST",
+      `/api/teams/${team.id}/seasons/${season.id}/events`,
+      { headers: headers(owner), body: tuesdaysUntil("2029-02-27") },
+    );
+    expect(seriesResponse.status).toBe(201);
+    const { series } = z.object({ series: entity }).parse(JSON.parse(seriesResponse.body));
+    const edit = (app: RuntimeApplication, untilDate: string) =>
+      app.app.handle("POST", `/api/teams/${team.id}/events/${series.id}/update`, {
+        headers: headers(owner),
+        body: tuesdaysUntil(untilDate),
+      });
+    const states = async () =>
+      runtime.sql
+        .prepare(
+          "SELECT local_date, status, cancelled_reason FROM event_occurrences WHERE series_id = ? ORDER BY local_date",
+        )
+        .all([series.id]);
+    const scheduled = (localDate: string) => ({
+      local_date: localDate,
+      status: "scheduled",
+      cancelled_reason: null,
+    });
+    const dropped = (localDate: string) => ({
+      local_date: localDate,
+      status: "cancelled",
+      cancelled_reason: "Removed by schedule change",
+    });
+    const sixDates = [
+      "2029-02-06",
+      "2029-02-13",
+      "2029-02-20",
+      "2029-02-27",
+      "2029-03-06",
+      "2029-03-13",
+    ];
+
+    expect((await edit(runtime, "2029-03-13")).status).toBe(200);
+    expect(await states()).toEqual(sixDates.map(scheduled));
+    expect((await edit(peer, "2029-02-13")).status).toBe(200);
+    const twoLast = [...sixDates.slice(0, 2).map(scheduled), ...sixDates.slice(2).map(dropped)];
+    expect(await states()).toEqual(twoLast);
+    expect((await edit(runtime, "2029-03-13")).status).toBe(200);
+    expect(await states()).toEqual(sixDates.map(scheduled));
+
+    // Reads pass the lock; each edit's batch waits at its series update.
+    const edits = await race(
+      runtime,
+      team.id,
+      [() => edit(runtime, "2029-02-13"), () => edit(peer, "2029-03-13")],
+      "LOCK TABLE event_series IN EXCLUSIVE MODE",
+    );
+    expect(edits.map((response) => response.status)).toEqual([200, 200]);
+    const { until_date: untilDate } = z
+      .object({ until_date: z.string() })
+      .parse(
+        await runtime.sql
+          .prepare("SELECT until_date FROM event_series WHERE id = ?")
+          .get([series.id]),
+      );
+    expect(["2029-02-13", "2029-03-13"]).toContain(untilDate);
+    expect(await states()).toEqual(untilDate === "2029-02-13" ? twoLast : sixDates.map(scheduled));
   }, 30_000);
 
   it("rolls back a whole batch when its abortUnless guard fails, and maps it to EvidenceChangedError", async () => {

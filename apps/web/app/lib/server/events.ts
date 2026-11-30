@@ -4,7 +4,7 @@ import type { Clock } from "./application-contracts";
  *
  * A series stores the human agreement — "practice, 5:00pm Tuesdays, America/
  * Los_Angeles, through June" — and every date it names becomes a durable
- * `event_occurrences` row in the same transaction, unique on
+ * `event_occurrences` row in the same write batch, unique on
  * `(series_id, local_date)`. Attendance, cancellation, and (later) duties
  * attach to those rows, so nothing is ever computed-then-lost at read time.
  *
@@ -36,10 +36,11 @@ import {
   dropTableSql,
   eq,
   inList,
+  isNull,
   rawChanges,
   text,
 } from "@lesto/db";
-import type { Db } from "@lesto/db";
+import type { BatchQuery, Db } from "@lesto/db";
 import type { MigrationEntry } from "@lesto/migrate";
 import type { Context, Lesto } from "@lesto/web";
 import {
@@ -56,7 +57,7 @@ import type { CreateEventInput, EventSchedule } from "@snackday/domain";
 import { z } from "zod";
 
 import type { SessionService as Sessions } from "./application-contracts";
-import { proofGuard } from "./authorization";
+import { abortUnless, EvidenceChangedError, proofGuard, runGuardedBatch } from "./authorization";
 import type { EvidenceProof, SqlGuard } from "./authorization";
 import { activeApplicationActor } from "./coordination-actor";
 import type {
@@ -65,7 +66,8 @@ import type {
   CoordinationResult,
   CoordinationServices,
 } from "./coordination-contracts";
-import { insertDutySlot, projectedDutySlot } from "./duties";
+import { dutySlots, newDutySlotRow, projectDutySlot, projectedDutySlot } from "./duties";
+import { errorChain } from "./error-chain";
 import { eventCreationReceipts } from "./event-creation-receipts";
 import { instantFromWallTime, isValidTimeZone, scheduleDates } from "./event-time";
 import { authenticatedAdult, people } from "./identity";
@@ -73,11 +75,12 @@ import {
   activeOccurrenceForOperation,
   activeSeasonForOperation,
   activeSeriesForOperation,
+  authorizedActiveSeason,
   eventOccurrences,
   eventSeries,
 } from "./occurrence-access";
 import { participants } from "./roster";
-import { manageableActiveTeam, readableActiveTeam, teamAccess, teams } from "./teams";
+import { readableActiveTeam, teamAccess } from "./teams";
 
 export { eventOccurrences, eventSeries } from "./occurrence-access";
 
@@ -305,30 +308,25 @@ function scheduleColumns(schedule: EventSchedule) {
   };
 }
 
-async function insertOccurrence(
-  tx: Db,
+function newOccurrenceRow(
   series: { id: string; teamId: string },
   schedule: EventSchedule,
   localDate: string,
   now: string,
-) {
-  return tx
-    .insert(eventOccurrences)
-    .values({
-      id: `event_occurrence_${crypto.randomUUID()}`,
-      seriesId: series.id,
-      teamId: series.teamId,
-      localDate,
-      startsAtUtc: instantFromWallTime(localDate, schedule.localTime, schedule.timeZone),
-      durationMinutes: schedule.durationMinutes,
-      status: "scheduled",
-      cancelledReason: null,
-      cancelledAt: null,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .returning()
-    .get();
+): OccurrenceRow {
+  return {
+    id: `event_occurrence_${crypto.randomUUID()}`,
+    seriesId: series.id,
+    teamId: series.teamId,
+    localDate,
+    startsAtUtc: instantFromWallTime(localDate, schedule.localTime, schedule.timeZone),
+    durationMinutes: schedule.durationMinutes,
+    status: "scheduled",
+    cancelledReason: null,
+    cancelledAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
 }
 
 /** Every occurrence of one series, ascending by date — the one read order. */
@@ -382,12 +380,12 @@ function canonicalEventInput(input: CreateEventInput): string {
 }
 
 async function eventCreationReceipt(
-  tx: Db,
+  db: Db,
   actor: ApplicationActor,
   target: { teamId: string; seasonId: string },
   requestId: string,
 ) {
-  return tx
+  return db
     .select()
     .from(eventCreationReceipts)
     .where(
@@ -401,28 +399,67 @@ async function eventCreationReceipt(
     .get();
 }
 
-// Serialize idempotency decisions for one team's event creations across
-// independent PostgreSQL pools. SQLite already serializes transaction writers.
-async function lockTeamEventCreation(tx: Db, teamId: string): Promise<void> {
-  await tx.update(teams).set({ id: teamId }).where(eq(teams.id, teamId)).run();
+/**
+ * Whether `error`, or a cause under it, is the UNIQUE index `index` on `table`
+ * refusing a row. SQLite names the table in its message; Postgres names the
+ * index in its `constraint` field and its message.
+ */
+function isUniqueViolation(error: unknown, table: string, index: string): boolean {
+  return errorChain(error).some((link) => {
+    if (!(link instanceof Error)) return false;
+    const fields = link as { readonly code?: unknown; readonly constraint?: unknown };
+    const sqlite = link.message.includes(`UNIQUE constraint failed: ${table}.`);
+    const postgres =
+      fields.code === POSTGRES_UNIQUE_VIOLATION &&
+      (fields.constraint === index || link.message.includes(`"${index}"`));
+    return sqlite || postgres;
+  });
 }
 
+const POSTGRES_UNIQUE_VIOLATION = "23505";
+const EVENT_CREATION_RECEIPTS_TABLE = "event_creation_receipts";
+const EVENT_CREATION_RECEIPTS_REQUEST_INDEX = "event_creation_receipts_request_idx";
+const EVENT_OCCURRENCES_TABLE = "event_occurrences";
+const EVENT_OCCURRENCES_SERIES_DATE_INDEX = "event_occurrences_series_local_date_idx";
+
+/** A batch that tried to write a second receipt for one request key; nothing was written. */
+function isDuplicateReceipt(error: unknown): boolean {
+  return isUniqueViolation(
+    error,
+    EVENT_CREATION_RECEIPTS_TABLE,
+    EVENT_CREATION_RECEIPTS_REQUEST_INDEX,
+  );
+}
+
+/** A batch that tried to add an occurrence on a date the series already holds; nothing was written. */
+function isDuplicateOccurrenceDate(error: unknown): boolean {
+  return isUniqueViolation(error, EVENT_OCCURRENCES_TABLE, EVENT_OCCURRENCES_SERIES_DATE_INDEX);
+}
+
+/** A guarded write runs once, and once more with fresh reads when its evidence or state changed. */
+const GUARDED_WRITE_ATTEMPTS = 2;
+
+/** Bound per state check statement: five parameters a row keeps each statement under D1's 100. */
+const OCCURRENCE_CHECKS_PER_STATEMENT = 15;
+
+const STATE_CHANGED = Symbol("state changed");
+
 async function createdEventResponse(
-  tx: Db,
+  db: Db,
   actor: ApplicationActor,
   receipt: NonNullable<Awaited<ReturnType<typeof eventCreationReceipt>>>,
 ) {
-  const resolved = await activeSeriesForOperation(tx, actor.personId, "team.operations.manage", {
+  const resolved = await activeSeriesForOperation(db, actor.personId, "team.operations.manage", {
     teamId: receipt.teamId,
     seriesId: receipt.seriesId,
   });
   if (resolved === undefined || resolved.series.seasonId !== receipt.seasonId) return;
 
-  const occurrences = await seriesOccurrenceRows(tx, resolved.series.id);
+  const occurrences = await seriesOccurrenceRows(db, resolved.series.id);
   const duty =
     receipt.dutySlotId === null
       ? undefined
-      : await projectedDutySlot(tx, receipt.teamId, undefined, receipt.dutySlotId);
+      : await projectedDutySlot(db, receipt.teamId, undefined, receipt.dutySlotId);
   if (
     receipt.dutySlotId !== null &&
     (duty === undefined || !occurrences.some((occurrence) => occurrence.id === duty.occurrenceId))
@@ -435,6 +472,177 @@ async function createdEventResponse(
     occurrences: occurrences.map(projectEventOccurrence),
     dutySlots: duty === undefined ? [] : [duty],
   });
+}
+
+type CreateEventOutcome = Awaited<ReturnType<CoordinationOperations["createEvent"]>>;
+
+type EventCreateAuthorization =
+  | { readonly ok: false; readonly refusal: CoordinationResult<never> }
+  | {
+      readonly ok: true;
+      readonly actor: ApplicationActor;
+      readonly teamId: string;
+      readonly seasonId: string;
+      readonly proofs: readonly EvidenceProof[];
+    };
+
+/** Every check an event creation runs before it writes, from the actor on. */
+async function authorizeEventCreate(
+  db: Db,
+  candidateActor: ApplicationActor,
+  target: { readonly teamId: string; readonly seasonId: string },
+): Promise<EventCreateAuthorization> {
+  const actor = await activeApplicationActor(db, candidateActor);
+  if (actor === undefined) {
+    return {
+      ok: false,
+      refusal: operationError(401, "authentication_required", "authentication required"),
+    };
+  }
+  const teamRefusal = {
+    ok: false,
+    refusal: operationError(404, "team_not_found", "team not found"),
+  } as const;
+  const access = await teamAccess(db, target.teamId, actor.personId);
+  if (access === undefined || !access.capabilities.manage) return teamRefusal;
+  const season = await authorizedActiveSeason(db, actor.personId, "team.operations.manage", {
+    teamId: access.team.id,
+    seasonId: target.seasonId,
+  });
+  if (season === undefined) return teamRefusal;
+  return {
+    ok: true,
+    actor,
+    teamId: access.team.id,
+    seasonId: season.season.id,
+    proofs: [access.proof, season.proof],
+  };
+}
+
+async function replayedEventCreate(
+  db: Db,
+  actor: ApplicationActor,
+  receipt: NonNullable<Awaited<ReturnType<typeof eventCreationReceipt>>>,
+  requestHash: string | undefined,
+): Promise<CreateEventOutcome> {
+  if (receipt.actorPersonId !== actor.personId || receipt.requestHash !== requestHash) {
+    return operationError(
+      409,
+      "request_id_conflict",
+      "requestId was already used for a different event",
+    );
+  }
+  const response = await createdEventResponse(db, actor, receipt);
+  if (response === undefined) return operationError(404, "event_not_found", "event not found");
+  return { ok: true, value: response };
+}
+
+/**
+ * One guarded batch writes the series, its occurrences, the optional duty slot
+ * and the receipt. The receipt's UNIQUE request key decides a same-key race:
+ * the losing batch rolls back whole and answers the winner's receipt.
+ */
+async function writeEventCreate(
+  services: CoordinationServices,
+  authorized: Extract<EventCreateAuthorization, { ok: true }>,
+  command: {
+    readonly input: CreateEventInput;
+    readonly dates: readonly string[];
+    readonly requestHash: string | undefined;
+  },
+): Promise<CreateEventOutcome | typeof STATE_CHANGED> {
+  const { db } = services;
+  const { actor, teamId, seasonId } = authorized;
+  const { input, requestHash } = command;
+  const receiptTarget = { teamId, seasonId };
+  if (input.requestId !== undefined) {
+    const receipt = await eventCreationReceipt(db, actor, receiptTarget, input.requestId);
+    if (receipt !== undefined) return replayedEventCreate(db, actor, receipt, requestHash);
+  }
+
+  const now = new Date(services.clock()).toISOString();
+  const [firstDate] = command.dates;
+  const dutyOccurrenceUnavailable =
+    firstDate === undefined ||
+    instantFromWallTime(firstDate, input.schedule.localTime, input.schedule.timeZone) <= now;
+  if (input.snackDuty !== undefined && dutyOccurrenceUnavailable) {
+    return operationError(
+      409,
+      "event_occurrence_unavailable",
+      "event occurrence is not available for duty assignment",
+    );
+  }
+
+  const series: SeriesRow = {
+    id: `event_series_${crypto.randomUUID()}`,
+    teamId,
+    seasonId,
+    title: input.title,
+    kind: input.kind,
+    location: input.location ?? null,
+    notes: input.notes ?? null,
+    ...scheduleColumns(input.schedule),
+    status: "active",
+    createdAt: now,
+    updatedAt: now,
+  };
+  const occurrences = command.dates.map((localDate) =>
+    newOccurrenceRow(series, input.schedule, localDate, now),
+  );
+  const [firstOccurrence] = occurrences;
+  if (input.snackDuty !== undefined && firstOccurrence === undefined) {
+    throw new Error("Single event did not materialize.");
+  }
+  const duty =
+    input.snackDuty === undefined || firstOccurrence === undefined
+      ? undefined
+      : newDutySlotRow({
+          teamId,
+          occurrenceId: firstOccurrence.id,
+          input: input.snackDuty,
+          actorPersonId: actor.personId,
+          now,
+        });
+  const receipt =
+    input.requestId === undefined || requestHash === undefined
+      ? undefined
+      : {
+          id: `event_creation_receipt_${crypto.randomUUID()}`,
+          actorAccountId: actor.accountId,
+          actorPersonId: actor.personId,
+          teamId,
+          seasonId,
+          requestId: input.requestId,
+          requestHash,
+          seriesId: series.id,
+          dutySlotId: duty?.id ?? null,
+          createdAt: now,
+        };
+
+  try {
+    await runGuardedBatch(db, proofGuard(...authorized.proofs), [
+      db.insert(eventSeries).values(series),
+      ...occurrences.map((row) => db.insert(eventOccurrences).values(row)),
+      ...(duty === undefined ? [] : [db.insert(dutySlots).values(duty)]),
+      ...(receipt === undefined ? [] : [db.insert(eventCreationReceipts).values(receipt)]),
+    ]);
+  } catch (error) {
+    if (error instanceof EvidenceChangedError) return STATE_CHANGED;
+    if (input.requestId !== undefined && isDuplicateReceipt(error)) {
+      const winner = await eventCreationReceipt(db, actor, receiptTarget, input.requestId);
+      if (winner !== undefined) return replayedEventCreate(db, actor, winner, requestHash);
+    }
+    throw error;
+  }
+
+  return {
+    ok: true,
+    value: createEventResponseSchema.parse({
+      series: projectEventSeries(series),
+      occurrences: occurrences.map(projectEventOccurrence),
+      dutySlots: duty === undefined ? [] : [projectDutySlot(duty, undefined)],
+    }),
+  };
 }
 
 export function createEventOperations(
@@ -455,124 +663,18 @@ export function createEventOperations(
       const requestHash =
         input.requestId === undefined ? undefined : await sha256(canonicalEventInput(input));
 
-      return services.db.transaction(async (tx) => {
-        const actor = await activeApplicationActor(tx, candidateActor);
-        if (actor === undefined) {
-          return operationError(401, "authentication_required", "authentication required");
-        }
-        const team = await manageableActiveTeam(tx, teamId, actor.personId);
-        if (team === undefined) return operationError(404, "team_not_found", "team not found");
-        const season = await activeSeasonForOperation(
-          tx,
-          actor.personId,
-          "team.operations.manage",
-          { teamId, seasonId },
-        );
-        if (season === undefined) return operationError(404, "team_not_found", "team not found");
-
-        if (input.requestId !== undefined) {
-          await lockTeamEventCreation(tx, team.id);
-          const receipt = await eventCreationReceipt(
-            tx,
-            actor,
-            { teamId: team.id, seasonId: season.id },
-            input.requestId,
-          );
-          if (receipt !== undefined) {
-            if (receipt.actorPersonId !== actor.personId || receipt.requestHash !== requestHash) {
-              return operationError(
-                409,
-                "request_id_conflict",
-                "requestId was already used for a different event",
-              );
-            }
-            const response = await createdEventResponse(tx, actor, receipt);
-            if (response === undefined) {
-              return operationError(404, "event_not_found", "event not found");
-            }
-            return { ok: true, value: response };
-          }
-        }
-
-        const now = new Date(services.clock()).toISOString();
-        if (input.snackDuty !== undefined) {
-          const localDate = materialized.dates[0];
-          if (
-            localDate === undefined ||
-            instantFromWallTime(localDate, input.schedule.localTime, input.schedule.timeZone) <= now
-          ) {
-            return operationError(
-              409,
-              "event_occurrence_unavailable",
-              "event occurrence is not available for duty assignment",
-            );
-          }
-        }
-        const row = await tx
-          .insert(eventSeries)
-          .values({
-            id: `event_series_${crypto.randomUUID()}`,
-            teamId: team.id,
-            seasonId: season.id,
-            title: input.title,
-            kind: input.kind,
-            location: input.location ?? null,
-            notes: input.notes ?? null,
-            ...scheduleColumns(input.schedule),
-            status: "active",
-            createdAt: now,
-            updatedAt: now,
-          })
-          .returning()
-          .get();
-        const occurrenceRows = [];
-        for (const localDate of materialized.dates) {
-          occurrenceRows.push(await insertOccurrence(tx, row, input.schedule, localDate, now));
-        }
-
-        let duty;
-        if (input.snackDuty !== undefined) {
-          const occurrence = occurrenceRows[0];
-          if (occurrence === undefined) throw new Error("Single event did not materialize.");
-          duty = await insertDutySlot(tx, {
-            teamId: team.id,
-            occurrenceId: occurrence.id,
-            input: input.snackDuty,
-            actorPersonId: actor.personId,
-            now,
-          });
-        }
-
-        if (input.requestId !== undefined && requestHash !== undefined) {
-          await tx
-            .insert(eventCreationReceipts)
-            .values({
-              id: `event_creation_receipt_${crypto.randomUUID()}`,
-              actorAccountId: actor.accountId,
-              actorPersonId: actor.personId,
-              teamId: team.id,
-              seasonId: season.id,
-              requestId: input.requestId,
-              requestHash,
-              seriesId: row.id,
-              dutySlotId: duty?.id ?? null,
-              createdAt: now,
-            })
-            .run();
-        }
-
-        return {
-          ok: true,
-          value: createEventResponseSchema.parse({
-            series: projectEventSeries(row),
-            occurrences: occurrenceRows.map(projectEventOccurrence),
-            dutySlots:
-              duty === undefined
-                ? []
-                : [await projectedDutySlot(tx, team.id, duty.occurrenceId, duty.id)],
-          }),
-        };
-      });
+      const target = { teamId, seasonId };
+      for (let attempt = 0; attempt < GUARDED_WRITE_ATTEMPTS; attempt += 1) {
+        const authorized = await authorizeEventCreate(services.db, candidateActor, target);
+        if (!authorized.ok) return authorized.refusal;
+        const outcome = await writeEventCreate(services, authorized, {
+          input,
+          dates: materialized.dates,
+          requestHash,
+        });
+        if (outcome !== STATE_CHANGED) return outcome;
+      }
+      return operationError(404, "team_not_found", "team not found");
     },
 
     async listSeasonEvents(candidateActor, targetInput) {
@@ -642,6 +744,32 @@ function reinstatesOnReturn(row: OccurrenceRow, startsAtUtc: string, now: string
   );
 }
 
+interface OccurrenceExpectation {
+  readonly id: string;
+  readonly status: string;
+  readonly cancelledReason: string | null;
+  readonly startsAtUtc: string;
+  readonly durationMinutes: number;
+}
+
+interface ReconcilePlan {
+  readonly writes: readonly BatchQuery<unknown>[];
+  readonly pinned: readonly OccurrenceExpectation[];
+  readonly occurrences: readonly OccurrenceRow[];
+  readonly occurrenceCount: number;
+}
+
+/** The row still holds the status and reason the reconcile read, so a write never undoes a newer cancel. */
+function occurrenceAsRead(row: OccurrenceRow) {
+  return and(
+    eq(eventOccurrences.id, row.id),
+    eq(eventOccurrences.status, row.status),
+    row.cancelledReason === null
+      ? isNull(eventOccurrences.cancelledReason)
+      : eq(eventOccurrences.cancelledReason, row.cancelledReason),
+  );
+}
+
 /**
  * The schedule-edit reconcile, keyed by local date (ADR 0009): kept dates keep
  * their row (attendance and cancellation state included) with time fields
@@ -652,55 +780,211 @@ function reinstatesOnReturn(row: OccurrenceRow, startsAtUtc: string, now: string
  * A kept date whose row was cancelled BY A PREVIOUS EDIT is reinstated, so
  * drop-then-restore returns the series to where it started instead of stranding
  * cancelled rows the unique `(series_id, local_date)` index forbids replacing.
+ *
+ * The plan is computed in JS from one read and written as one batch.
  */
-async function reconcileOccurrences(
-  tx: Db,
+function reconcilePlan(
+  db: Db,
   series: { id: string; teamId: string },
   schedule: EventSchedule,
   dates: readonly string[],
+  existing: readonly OccurrenceRow[],
   now: string,
-): Promise<void> {
-  const existing = await seriesOccurrenceRows(tx, series.id);
+): ReconcilePlan {
   const existingByDate = new Map(existing.map((row) => [row.localDate, row] as const));
   const kept = new Set(dates);
+  const writes: BatchQuery<unknown>[] = [];
+  const pinned: OccurrenceExpectation[] = [];
+  const after = new Map(existing.map((row) => [row.id, row] as const));
+  let inserted = 0;
 
   for (const localDate of dates) {
     const row = existingByDate.get(localDate);
     if (row === undefined) {
-      await insertOccurrence(tx, series, schedule, localDate, now);
+      const added = newOccurrenceRow(series, schedule, localDate, now);
+      writes.push(db.insert(eventOccurrences).values(added));
+      pinned.push(added);
+      after.set(added.id, added);
+      inserted += 1;
       continue;
     }
     const startsAtUtc = instantFromWallTime(localDate, schedule.localTime, schedule.timeZone);
     const reinstate = reinstatesOnReturn(row, startsAtUtc, now);
-    await tx
-      .update(eventOccurrences)
-      .set({
-        startsAtUtc,
-        durationMinutes: schedule.durationMinutes,
-        ...(reinstate ? { status: "scheduled", cancelledReason: null, cancelledAt: null } : {}),
-        updatedAt: now,
-      })
-      .where(eq(eventOccurrences.id, row.id))
-      .run();
+    writes.push(
+      db
+        .update(eventOccurrences)
+        .set({
+          startsAtUtc,
+          durationMinutes: schedule.durationMinutes,
+          ...(reinstate ? { status: "scheduled", cancelledReason: null, cancelledAt: null } : {}),
+          updatedAt: now,
+        })
+        .where(occurrenceAsRead(row)),
+    );
+    const moved: OccurrenceRow = {
+      ...row,
+      startsAtUtc,
+      durationMinutes: schedule.durationMinutes,
+      ...(reinstate ? { status: "scheduled", cancelledReason: null, cancelledAt: null } : {}),
+      updatedAt: now,
+    };
+    pinned.push(moved);
+    after.set(moved.id, moved);
   }
 
   for (const row of existing) {
     if (kept.has(row.localDate)) continue;
-    if (row.status === "cancelled") continue;
-    if (row.startsAtUtc <= now) continue;
+    if (row.status === "cancelled" || row.startsAtUtc <= now) {
+      pinned.push(row);
+      continue;
+    }
 
-    await tx
-      .update(eventOccurrences)
-      .set({
-        status: "cancelled",
-        cancelledReason: RESCHEDULE_CANCEL_REASON,
-        cancelledAt: now,
-        updatedAt: now,
-      })
-      .where(eq(eventOccurrences.id, row.id))
-      .run();
+    writes.push(
+      db
+        .update(eventOccurrences)
+        .set({
+          status: "cancelled",
+          cancelledReason: RESCHEDULE_CANCEL_REASON,
+          cancelledAt: now,
+          updatedAt: now,
+        })
+        .where(occurrenceAsRead(row)),
+    );
+    const dropped: OccurrenceRow = {
+      ...row,
+      status: "cancelled",
+      cancelledReason: RESCHEDULE_CANCEL_REASON,
+      cancelledAt: now,
+      updatedAt: now,
+    };
+    pinned.push(dropped);
+    after.set(dropped.id, dropped);
   }
+
+  const occurrences = [...after.values()].toSorted(
+    (left, right) =>
+      left.localDate.localeCompare(right.localDate) || left.id.localeCompare(right.id),
+  );
+  return { writes, pinned, occurrences, occurrenceCount: existing.length + inserted };
 }
+
+function allOf(guards: readonly SqlGuard[]): SqlGuard {
+  return {
+    sql: guards.map((guard) => guard.sql).join(" AND "),
+    params: guards.flatMap((guard) => guard.params),
+  };
+}
+
+function occurrenceIs(expected: OccurrenceExpectation): SqlGuard {
+  const reason =
+    expected.cancelledReason === null
+      ? { sql: "event_occurrences.cancelled_reason IS NULL", params: [] }
+      : { sql: "event_occurrences.cancelled_reason = ?", params: [expected.cancelledReason] };
+  return {
+    sql: `EXISTS (SELECT 1 FROM event_occurrences WHERE event_occurrences.id = ? AND event_occurrences.status = ? AND ${reason.sql} AND event_occurrences.starts_at_utc = ? AND event_occurrences.duration_minutes = ?)`,
+    params: [
+      expected.id,
+      expected.status,
+      ...reason.params,
+      expected.startsAtUtc,
+      expected.durationMinutes,
+    ],
+  };
+}
+
+function chunked<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let start = 0; start < items.length; start += size) {
+    chunks.push(items.slice(start, start + size));
+  }
+  return chunks;
+}
+
+/**
+ * The state the reconcile read, checked after its writes in the same batch:
+ * the series is still this active series, it holds exactly the occurrences
+ * the reconcile knew of plus the ones it added, and every row it wrote now
+ * holds what it wrote. A skipped conditional write or a row another request
+ * added fails a check and rolls the batch back.
+ */
+function reconcileStateChecks(series: SeriesRow, plan: ReconcilePlan): BatchQuery<unknown>[] {
+  const seriesUnchanged = allOf([
+    {
+      sql: "EXISTS (SELECT 1 FROM event_series WHERE event_series.id = ? AND event_series.team_id = ? AND event_series.season_id = ? AND event_series.status = ?)",
+      params: [series.id, series.teamId, series.seasonId, "active"],
+    },
+    {
+      sql: "(SELECT COUNT(*) FROM event_occurrences WHERE event_occurrences.series_id = ?) = ?",
+      params: [series.id, plan.occurrenceCount],
+    },
+  ]);
+  return [
+    abortUnless(seriesUnchanged),
+    ...chunked(plan.pinned, OCCURRENCE_CHECKS_PER_STATEMENT).map((rows) =>
+      abortUnless(allOf(rows.map(occurrenceIs))),
+    ),
+  ];
+}
+
+type SeriesEditAuthorization =
+  | { readonly ok: false; readonly status: 404; readonly body: { readonly error: string } }
+  | { readonly ok: true; readonly series: SeriesRow; readonly proofs: readonly EvidenceProof[] };
+
+async function authorizeSeriesEdit(
+  db: Db,
+  personId: string,
+  target: { readonly teamId: string; readonly seriesId: string },
+): Promise<SeriesEditAuthorization> {
+  const access = await teamAccess(db, target.teamId, personId);
+  if (access === undefined || !access.capabilities.manage) {
+    return { ok: false, status: 404, body: teamNotFound };
+  }
+  const resolved = await activeSeriesForOperation(db, personId, "team.operations.manage", {
+    teamId: access.team.id,
+    seriesId: target.seriesId,
+  });
+  if (resolved === undefined) return { ok: false, status: 404, body: eventNotFound };
+  return { ok: true, series: resolved.series, proofs: [access.proof, resolved.proof] };
+}
+
+/** One guarded batch: the series update, the reconcile writes, then the state checks. */
+async function writeSeriesEdit(
+  db: Db,
+  authorized: Extract<SeriesEditAuthorization, { ok: true }>,
+  input: z.infer<typeof eventSeriesInputSchema>,
+  dates: readonly string[],
+  now: string,
+): Promise<{ series: SeriesRow; occurrences: readonly OccurrenceRow[] } | typeof STATE_CHANGED> {
+  const { series } = authorized;
+  const existing = await seriesOccurrenceRows(db, series.id);
+  const plan = reconcilePlan(db, series, input.schedule, dates, existing, now);
+  const edited = {
+    title: input.title,
+    kind: input.kind,
+    location: input.location ?? null,
+    notes: input.notes ?? null,
+    ...scheduleColumns(input.schedule),
+    updatedAt: now,
+  };
+  try {
+    await runGuardedBatch(db, proofGuard(...authorized.proofs), [
+      db.update(eventSeries).set(edited).where(eq(eventSeries.id, series.id)),
+      ...plan.writes,
+      ...reconcileStateChecks(series, plan),
+    ]);
+  } catch (error) {
+    if (error instanceof EvidenceChangedError || isDuplicateOccurrenceDate(error)) {
+      return STATE_CHANGED;
+    }
+    throw error;
+  }
+  return { series: { ...series, ...edited }, occurrences: plan.occurrences };
+}
+
+const seriesChanged = {
+  error: "event series changed; reload and try again",
+  code: "event_series_changed",
+} as const;
 
 async function updateSeries(
   c: Context<"/api/teams/:teamId/events/:seriesId/update">,
@@ -715,47 +999,27 @@ async function updateSeries(
   const materialized = materializableDates(input.schedule);
   if (!materialized.ok) return c.json(materialized.rejection, 422);
 
-  const outcome = await db.transaction(async (tx) => {
-    const team = await manageableActiveTeam(tx, c.param("teamId"), identity.person.id);
-    if (team === undefined) return null;
-
-    const resolved = await activeSeriesForOperation(
-      tx,
-      identity.person.id,
-      "team.operations.manage",
-      { teamId: team.id, seriesId: c.param("seriesId") },
-    );
-    if (resolved === undefined) return "no-series" as const;
-    const row = resolved.series;
+  const target = { teamId: c.param("teamId"), seriesId: c.param("seriesId") };
+  let personId = identity.person.id;
+  for (let attempt = 0; attempt < GUARDED_WRITE_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) {
+      const identityNow = await authenticatedAdult(db, sessions, c.header("cookie"));
+      if (identityNow === undefined) return c.json(unauthorized, 401);
+      personId = identityNow.person.id;
+    }
+    const authorized = await authorizeSeriesEdit(db, personId, target);
+    if (!authorized.ok) return c.json(authorized.body, authorized.status);
 
     const now = new Date(clock()).toISOString();
-    await tx
-      .update(eventSeries)
-      .set({
-        title: input.title,
-        kind: input.kind,
-        location: input.location ?? null,
-        notes: input.notes ?? null,
-        ...scheduleColumns(input.schedule),
-        updatedAt: now,
-      })
-      .where(eq(eventSeries.id, row.id))
-      .run();
-    await reconcileOccurrences(tx, row, input.schedule, materialized.dates, now);
+    const written = await writeSeriesEdit(db, authorized, input, materialized.dates, now);
+    if (written === STATE_CHANGED) continue;
 
-    const updated = await tx.select().from(eventSeries).where(eq(eventSeries.id, row.id)).get();
-    if (updated === undefined) throw new Error("Event series disappeared during update.");
-
-    return { series: updated, occurrences: await seriesOccurrenceRows(tx, row.id) };
-  });
-
-  if (outcome === null) return c.json(teamNotFound, 404);
-  if (outcome === "no-series") return c.json(eventNotFound, 404);
-
-  return c.json({
-    series: projectEventSeries(outcome.series),
-    occurrences: outcome.occurrences.map((row) => projectEventOccurrence(row)),
-  });
+    return c.json({
+      series: projectEventSeries(written.series),
+      occurrences: written.occurrences.map((row) => projectEventOccurrence(row)),
+    });
+  }
+  return c.json(seriesChanged, 409);
 }
 
 async function cancelOccurrence(
