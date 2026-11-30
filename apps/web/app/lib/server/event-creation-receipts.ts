@@ -5,7 +5,10 @@ import { teams, seasons } from "./teams";
 import { eventSeries } from "./occurrence-access";
 import { dutySlots } from "./duties";
 
-export const eventCreationReceipts = defineTable("event_creation_receipts", {
+export const EVENT_CREATION_RECEIPTS_TABLE = "event_creation_receipts";
+export const EVENT_CREATION_RECEIPTS_REQUEST_INDEX = "event_creation_receipts_request_idx";
+
+export const eventCreationReceipts = defineTable(EVENT_CREATION_RECEIPTS_TABLE, {
   id: text("id").primaryKey(),
   actorAccountId: text("actor_account_id")
     .notNull()
@@ -33,7 +36,7 @@ export const createEventCreationReceipts: MigrationEntry = {
     async up(schema) {
       await schema.execute(createTableSql(eventCreationReceipts, schema.dialect));
       await schema.execute(
-        "CREATE UNIQUE INDEX event_creation_receipts_request_idx ON event_creation_receipts (actor_account_id, team_id, season_id, request_id)",
+        `CREATE UNIQUE INDEX ${EVENT_CREATION_RECEIPTS_REQUEST_INDEX} ON ${EVENT_CREATION_RECEIPTS_TABLE} (actor_account_id, team_id, season_id, request_id)`,
       );
     },
     async down(schema) {

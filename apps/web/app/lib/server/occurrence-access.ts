@@ -59,7 +59,8 @@ export async function activeSeasonForOperation(
   return (await authorizedActiveSeason(db, personId, permission, target))?.season;
 }
 
-async function authorizedActiveSeason(
+/** The active same-team season and the evidence proof behind the allowed decision. */
+export async function authorizedActiveSeason(
   db: Db,
   personId: string,
   permission: DomainPermission,

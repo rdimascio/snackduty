@@ -328,33 +328,27 @@ export async function projectedDutySlots(tx: Db, teamId: string, occurrenceId: s
   );
 }
 
-export async function insertDutySlot(
-  tx: Db,
-  command: {
-    readonly teamId: string;
-    readonly occurrenceId: string;
-    readonly input: z.infer<typeof dutySlotInputSchema>;
-    readonly actorPersonId: string;
-    readonly now: string;
-  },
-) {
-  return tx
-    .insert(dutySlots)
-    .values({
-      id: `duty_slot_${crypto.randomUUID()}`,
-      teamId: command.teamId,
-      occurrenceId: command.occurrenceId,
-      label: command.input.label,
-      instructions: command.input.instructions ?? null,
-      assigneePersonId: null,
-      assignedByPersonId: null,
-      assignedAt: null,
-      createdByPersonId: command.actorPersonId,
-      createdAt: command.now,
-      updatedAt: command.now,
-    })
-    .returning()
-    .get();
+/** A new, unassigned duty slot row; the caller writes it in its own batch. */
+export function newDutySlotRow(command: {
+  readonly teamId: string;
+  readonly occurrenceId: string;
+  readonly input: z.infer<typeof dutySlotInputSchema>;
+  readonly actorPersonId: string;
+  readonly now: string;
+}) {
+  return {
+    id: `duty_slot_${crypto.randomUUID()}`,
+    teamId: command.teamId,
+    occurrenceId: command.occurrenceId,
+    label: command.input.label,
+    instructions: command.input.instructions ?? null,
+    assigneePersonId: null,
+    assignedByPersonId: null,
+    assignedAt: null,
+    createdByPersonId: command.actorPersonId,
+    createdAt: command.now,
+    updatedAt: command.now,
+  };
 }
 
 const operationError = <C extends string>(
