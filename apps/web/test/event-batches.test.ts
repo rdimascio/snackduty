@@ -562,4 +562,41 @@ describe("D1's bound parameter limit", () => {
     expect(largestStatement).toBeLessThan(D1_BOUND_PARAMETER_LIMIT);
     expect(batchSizes).toEqual([CREATE_STATEMENTS, EDIT_STATEMENTS]);
   });
+
+  it("keeps machine-cancelled rows, which carry a reason, under 100 parameters per statement", async () => {
+    const fixture = await buildFixture();
+    const everyDay = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+    const camp = (untilDate: string) => ({
+      title: "Camp",
+      kind: "practice",
+      schedule: {
+        timeZone: "UTC",
+        localTime: "09:00",
+        durationMinutes: 90,
+        frequency: "weekly",
+        byWeekday: everyDay,
+        startDate: "2029-02-01",
+        untilDate,
+      },
+    });
+    const created = await create(fixture, fixture.ownerCookie, camp("2029-08-19"));
+    expect(created.status).toBe(201);
+    const seriesId = (json(created) as { series: { id: string } }).series.id;
+
+    largestStatement = 0;
+    const shrunk = await update(fixture, fixture.ownerCookie, seriesId, camp("2029-02-01"));
+    expect(shrunk.status).toBe(200);
+    const shrinkLargest = largestStatement;
+    largestStatement = 0;
+    const grown = await update(fixture, fixture.ownerCookie, seriesId, camp("2029-08-19"));
+    expect(grown.status).toBe(200);
+
+    const cancelled = (await config.db
+      .prepare("SELECT COUNT(*) AS count FROM event_occurrences WHERE status = 'cancelled'")
+      .get()) as { count: number };
+    expect(cancelled.count).toBe(0);
+    expect(await count("event_occurrences")).toBe(MAX_SERIES_OCCURRENCES);
+    expect(shrinkLargest).toBeLessThan(D1_BOUND_PARAMETER_LIMIT);
+    expect(largestStatement).toBeLessThan(D1_BOUND_PARAMETER_LIMIT);
+  });
 });
