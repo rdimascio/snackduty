@@ -324,6 +324,8 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
         snackDuty: { label: "Bring fruit", instructions: "Synthetic fixture" },
       },
     };
+    // Reads pass the lock; each create's batch waits at its first insert, after
+    // both have read that no receipt exists. The receipt index then decides.
     const events = await race(
       runtime,
       team.id,
@@ -331,6 +333,7 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
         (app) => () =>
           createCoordinationOperations({ db: app.db, clock }).createEvent(actor, input),
       ),
+      "LOCK TABLE event_series IN EXCLUSIVE MODE",
     );
     expect(events[0]?.ok).toBe(true);
     expect(events[1]).toEqual(events[0]);
