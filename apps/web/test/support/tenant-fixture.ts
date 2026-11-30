@@ -57,6 +57,33 @@ export async function addHostname(
     .run([hostname, organizationId, NOW, NOW]);
 }
 
+export interface DatabaseOnlyOrganization {
+  readonly id: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly theme: string;
+  readonly modules: readonly string[];
+  readonly hostname: string;
+}
+
+/** An active organization with one active hostname that no static map knows. */
+export async function addOrganization(
+  sql: SqlDatabase,
+  organization: DatabaseOnlyOrganization,
+): Promise<void> {
+  await sql
+    .prepare(
+      "INSERT INTO organizations (id, slug, name, kind, status, theme, logo_key, created_at, updated_at) VALUES (?, ?, ?, 'club', 'active', ?, NULL, ?, ?)",
+    )
+    .run([organization.id, organization.slug, organization.name, organization.theme, NOW, NOW]);
+  for (const module of organization.modules) {
+    await sql
+      .prepare("INSERT INTO organization_modules (organization_id, module) VALUES (?, ?)")
+      .run([organization.id, module]);
+  }
+  await addHostname(sql, organization.hostname, organization.id);
+}
+
 export async function markHostnamePending(sql: SqlDatabase, hostname: string): Promise<void> {
   await sql
     .prepare("UPDATE organization_hostnames SET status = 'pending' WHERE hostname = ?")
