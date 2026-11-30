@@ -1,8 +1,10 @@
 import {
   BALLPLAYER_ORGANIZATION_ID,
   COACH_ORGANIZATION_ID,
+  SEEDED_ORGANIZATION_MODULES,
   SNACKDAY_ORGANIZATION_ID,
 } from "../lib/server/organizations";
+import type { OrganizationModule } from "../lib/server/organizations";
 import { FALLBACK_ORGANIZATION_ID } from "../tenant/tenant";
 
 export type Brand = "snackday" | "ballplayer" | "coach";
@@ -50,12 +52,27 @@ export function brandForOrganization(organizationId: string): Brand {
   return BRAND_BY_ORGANIZATION.get(organizationId) ?? "snackday";
 }
 
+function staticOrganizationForHost(host: string | undefined): string {
+  return STATIC_HOST_ORGANIZATIONS.get(hostName(host)) ?? FALLBACK_ORGANIZATION_ID;
+}
+
 export function brandForHost(host: string | undefined): Brand {
-  return brandForOrganization(
-    STATIC_HOST_ORGANIZATIONS.get(hostName(host)) ?? FALLBACK_ORGANIZATION_ID,
-  );
+  return brandForOrganization(staticOrganizationForHost(host));
 }
 
 export function brandOfRequest(headers: Readonly<Record<string, string>> | undefined): Brand {
   return brandForHost(headers?.["host"]);
+}
+
+const NO_MODULES: readonly OrganizationModule[] = [];
+
+/** The seeded module set of the organization the static host map names. */
+export function staticModulesForHost(host: string | undefined): readonly OrganizationModule[] {
+  return SEEDED_ORGANIZATION_MODULES.get(staticOrganizationForHost(host)) ?? NO_MODULES;
+}
+
+export function staticModulesOfRequest(
+  headers: Readonly<Record<string, string>> | undefined,
+): readonly OrganizationModule[] {
+  return staticModulesForHost(headers?.["host"]);
 }

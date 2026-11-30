@@ -1,11 +1,20 @@
 import type { LestoResponse } from "@lesto/web";
 
-import { brandForHost } from "../brand/brand";
-import type { Brand } from "../brand/brand";
+import { staticModulesForHost } from "../brand/brand";
+import {
+  BALLPLAYER_ORGANIZATION_ID,
+  COACH_ORGANIZATION_ID,
+  ORGANIZATION_MODULES,
+  SEEDED_ORGANIZATION_MODULES,
+  SNACKDAY_ORGANIZATION_ID,
+} from "../lib/server/organizations";
+import type { OrganizationModule } from "../lib/server/organizations";
 
 type HeaderMap = LestoResponse["headers"];
 
 type Directive = readonly [name: string, sources: readonly string[]];
+
+type ExtraSources = Readonly<Record<string, readonly string[]>>;
 
 export const REEL_MEDIA_ORIGIN = "https://media.dimasciobaseball.com";
 
@@ -28,8 +37,18 @@ const STRICT_DIRECTIVES: readonly Directive[] = [
   ["frame-ancestors", [NONE]],
 ];
 
-const SNACKDAY_EXTRA_SOURCES: Readonly<Record<string, readonly string[]>> = {
-  "img-src": [REEL_MEDIA_ORIGIN],
+const NO_EXTRA_SOURCES: ExtraSources = {};
+
+/**
+ * The only sources a module adds beyond the strict policy. Lesson posters come
+ * from the Reel media origin until they are proxied same-origin.
+ */
+const MODULE_EXTRA_SOURCES: Readonly<Record<OrganizationModule, ExtraSources>> = {
+  teams: NO_EXTRA_SOURCES,
+  cards: NO_EXTRA_SOURCES,
+  lessons: { "img-src": [REEL_MEDIA_ORIGIN] },
+  booking: NO_EXTRA_SOURCES,
+  articles: NO_EXTRA_SOURCES,
 };
 
 function serializePolicy(directives: readonly Directive[]): string {
@@ -38,30 +57,38 @@ function serializePolicy(directives: readonly Directive[]): string {
 
 function withExtraSources(
   directives: readonly Directive[],
-  extra: Readonly<Record<string, readonly string[]>>,
+  extras: readonly ExtraSources[],
 ): readonly Directive[] {
-  return directives.map(([name, sources]) => [name, [...sources, ...(extra[name] ?? [])]]);
+  return directives.map(([name, sources]) => [
+    name,
+    [...new Set([...sources, ...extras.flatMap((extra) => extra[name] ?? [])])],
+  ]);
 }
 
-export const BALLPLAYER_CONTENT_SECURITY_POLICY = serializePolicy(STRICT_DIRECTIVES);
+/** The policy for a tenant, from its module set only. */
+export function cspForModules(modules: Iterable<OrganizationModule>): string {
+  const enabled: ReadonlySet<OrganizationModule> = new Set(modules);
+  const extras = ORGANIZATION_MODULES.filter((module) => enabled.has(module)).map(
+    (module) => MODULE_EXTRA_SOURCES[module],
+  );
+  return serializePolicy(withExtraSources(STRICT_DIRECTIVES, extras));
+}
 
-export const COACH_CONTENT_SECURITY_POLICY = serializePolicy(STRICT_DIRECTIVES);
+function seededPolicy(organizationId: string): string {
+  const modules = SEEDED_ORGANIZATION_MODULES.get(organizationId);
+  if (modules === undefined) throw new Error(`No seeded organization ${organizationId}.`);
+  return cspForModules(modules);
+}
 
-export const SNACKDAY_CONTENT_SECURITY_POLICY = serializePolicy(
-  withExtraSources(STRICT_DIRECTIVES, SNACKDAY_EXTRA_SOURCES),
-);
+export const BALLPLAYER_CONTENT_SECURITY_POLICY = seededPolicy(BALLPLAYER_ORGANIZATION_ID);
+
+export const COACH_CONTENT_SECURITY_POLICY = seededPolicy(COACH_ORGANIZATION_ID);
+
+export const SNACKDAY_CONTENT_SECURITY_POLICY = seededPolicy(SNACKDAY_ORGANIZATION_ID);
+
+export const STRICT_CONTENT_SECURITY_POLICY = cspForModules([]);
 
 export const CONTENT_SECURITY_POLICY_HEADER = "content-security-policy";
-
-const POLICY_BY_BRAND: Readonly<Record<Brand, string>> = {
-  ballplayer: BALLPLAYER_CONTENT_SECURITY_POLICY,
-  coach: COACH_CONTENT_SECURITY_POLICY,
-  snackday: SNACKDAY_CONTENT_SECURITY_POLICY,
-};
-
-export function contentSecurityPolicyFor(brand: Brand): string {
-  return POLICY_BY_BRAND[brand];
-}
 
 export function withContentSecurityPolicy<R extends { readonly headers: HeaderMap }>(
   response: R,
@@ -85,7 +112,7 @@ export function withBrandSecurityFetch<Context>(
     const secured = new Response(response.body, response);
     secured.headers.set(
       CONTENT_SECURITY_POLICY_HEADER,
-      contentSecurityPolicyFor(brandForHost(request.headers.get("host") ?? undefined)),
+      cspForModules(staticModulesForHost(request.headers.get("host") ?? undefined)),
     );
     return secured;
   };

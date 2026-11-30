@@ -135,6 +135,10 @@ const SEEDED_ORGANIZATIONS: readonly SeededOrganization[] = [
   },
 ];
 
+/** The module set each seeded organization starts with, for callers with no database. */
+export const SEEDED_ORGANIZATION_MODULES: ReadonlyMap<string, readonly OrganizationModule[]> =
+  new Map(SEEDED_ORGANIZATIONS.map((organization) => [organization.id, organization.modules]));
+
 /** The fixed timestamp of every seeded row, so the migration gives the same rows on every database. */
 const ORGANIZATION_SEED_TIME = "2026-11-25T00:00:00.000Z";
 

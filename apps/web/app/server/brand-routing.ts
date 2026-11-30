@@ -12,7 +12,7 @@ import type {
 
 import { BALLPLAYER_APP_PAGE_PATH } from "../ballplayer/app-data";
 import type { BallplayerAppModule, BallplayerAppPage } from "../ballplayer/app-data";
-import { brandForOrganization, brandOfRequest } from "../brand/brand";
+import { brandForOrganization, brandOfRequest, staticModulesOfRequest } from "../brand/brand";
 import type { Brand } from "../brand/brand";
 import { COACH_ARTICLE_PATH, COACH_ARTICLES_PATH } from "../coach/articles";
 import type { CoachArticles } from "../coach/articles";
@@ -26,9 +26,9 @@ import {
   coachRobotsResponse,
   coachSitemapResponse,
 } from "../coach/sitemap";
-import { contentSecurityPolicyFor, withContentSecurityPolicy } from "./content-security-policy";
+import { cspForModules, withContentSecurityPolicy } from "./content-security-policy";
 import { FONT_ROUTE, fontResponse } from "./fonts";
-import type { RequestHeaders, TenantResolver } from "../tenant/tenant";
+import type { RequestHeaders, Tenant, TenantResolver } from "../tenant/tenant";
 
 export type RequestHandle = (
   method: string,
@@ -213,17 +213,15 @@ async function routedBrand(
 
 /**
  * The CSP wrapper sits outside the kernel, so it never reads: it takes the
- * tenant the router resolved for this host, or the static host map for a
- * request the router never saw (a kernel 403 or 429, a built asset).
+ * modules of the tenant the router resolved for this host, or the static host
+ * map's modules for a request the router never saw (a kernel 403 or 429, a
+ * built asset).
  */
-function securedBrand(
+function securedModules(
   headers: RequestHeaders | undefined,
   tenants: TenantResolver | undefined,
-): Brand {
-  const tenant = tenants?.peek(headers);
-  return tenant === undefined
-    ? brandOfRequest(headers)
-    : brandForOrganization(tenant.organizationId);
+): Tenant["modules"] {
+  return tenants?.peek(headers)?.modules ?? staticModulesOfRequest(headers);
 }
 
 export function withBrandSecurity(handle: RequestHandle, tenants?: TenantResolver): RequestHandle {
@@ -231,7 +229,7 @@ export function withBrandSecurity(handle: RequestHandle, tenants?: TenantResolve
     const response = await handle(method, path, options);
     return withContentSecurityPolicy(
       response,
-      contentSecurityPolicyFor(securedBrand(options?.headers, tenants)),
+      cspForModules(securedModules(options?.headers, tenants)),
     );
   };
 }
