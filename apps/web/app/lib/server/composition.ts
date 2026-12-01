@@ -54,6 +54,7 @@ import {
   moveInvitationEmailToRows,
 } from "./invitation-sends";
 import type { InvitationPayloadCipher } from "./invitation-sends";
+import type { CurrentAfterResponse } from "./email-status";
 import { registerRosterImportRoutes } from "./roster-import";
 import { createRoster, registerRosterRoutes } from "./roster";
 import { addRosterNameKeys } from "./roster-name-keys";
@@ -167,6 +168,9 @@ export interface ApplicationOptions {
   readonly dialect?: Dialect;
   readonly lessons?: LessonOptions;
   readonly lessonRequestDelivery?: LessonRequestDelivery;
+  /** The current request's `ctx.waitUntil` in a Worker; unset, a request waits for its first send. */
+  readonly currentAfterResponse?: CurrentAfterResponse;
+  readonly inlineSendTimeoutMs?: number;
 }
 export const applicationMigrations = [
   createIdentity,
@@ -214,12 +218,21 @@ export function createApplication(options: ApplicationOptions) {
     throw new Error("Session services must match the application environment.");
   }
   const dialect = options.dialect === undefined ? {} : { dialect: options.dialect };
+  const inlineSendTimeout =
+    options.inlineSendTimeoutMs === undefined
+      ? {}
+      : { inlineSendTimeoutMs: options.inlineSendTimeoutMs };
+  const currentAfterResponse =
+    options.currentAfterResponse === undefined
+      ? {}
+      : { currentAfterResponse: options.currentAfterResponse };
   const invitationEmail =
     options.invitationCipher === undefined
       ? undefined
       : createInvitationEmail({
           sql: options.sql,
           ...dialect,
+          ...inlineSendTimeout,
           deliverer: options.inviteDelivery,
           cipher: options.invitationCipher,
           clock: options.clock,
@@ -237,6 +250,7 @@ export function createApplication(options: ApplicationOptions) {
   const lessonRequests = createLessonRequestOperations({
     sql: options.sql,
     ...dialect,
+    ...inlineSendTimeout,
     clock: options.clock,
     ...(options.lessonRequestDelivery === undefined
       ? {}
@@ -262,6 +276,7 @@ export function createApplication(options: ApplicationOptions) {
     {
       clock: options.clock,
       ...(invitationEmail === undefined ? {} : { email: invitationEmail }),
+      ...currentAfterResponse,
       verifiedEmails: verifiedRecipientEmails,
     },
   );
@@ -303,6 +318,7 @@ export function createApplication(options: ApplicationOptions) {
     lessonRequests,
     coachBooking: {
       requests: lessonRequests,
+      ...currentAfterResponse,
       postLimit: bookingPostRateLimit({ sql: options.sql, ...dialect }),
     } satisfies CoachBookingServices,
   };

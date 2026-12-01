@@ -4,14 +4,16 @@
  * message, because the body can carry a live bearer link.
  */
 
+/** Recipients the Cloudflare `send_email` binding accepts in one message. */
+export const MAX_RECIPIENTS_PER_EMAIL = 50;
+
 export interface EmailMessage {
-  readonly to: string;
+  /** One address, or every address of one person, sent as one message. */
+  readonly to: string | readonly string[];
   readonly subject: string;
   readonly text: string;
   /** The provider's Reply-To header. */
   readonly replyTo?: string;
-  /** One key per message; a test transport uses it to refuse a second delivery. */
-  readonly idempotencyKey: string;
 }
 
 export interface EmailTransport {
@@ -28,16 +30,13 @@ export interface RecordingEmailTransport extends EmailTransport {
   readonly messages: readonly EmailMessage[];
 }
 
-/** Records messages in memory and honors idempotency keys like a real provider. */
+/** Records every message in memory, like a provider with no duplicate check. */
 export function recordingEmailTransport(): RecordingEmailTransport {
   const messages: EmailMessage[] = [];
-  const sentKeys = new Set<string>();
 
   return {
     messages,
     send(message) {
-      if (sentKeys.has(message.idempotencyKey)) return Promise.resolve();
-      sentKeys.add(message.idempotencyKey);
       messages.push(message);
       return Promise.resolve();
     },

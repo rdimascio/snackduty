@@ -17,7 +17,7 @@ import {
   revokeAllAccountSessions,
 } from "./identity";
 import { EMAIL_CANCELLED, EMAIL_PENDING } from "./email-status";
-import { invitationSends } from "./invitation-sends";
+import { CLEARED_EMAIL_SCHEDULE, invitationSends } from "./invitation-sends";
 import { invitations } from "./invitations";
 import { isManagingGuardian, lessonAnswers } from "../../lessons/lessons";
 import { sameDisplayName } from "./people-identity";
@@ -254,12 +254,20 @@ export async function eraseAccount(
     eq(invitations.acceptedByPersonId, identity.personId),
     inList(invitations.recipientEmail, addresses),
   );
+  const createdByOrAddressedToThisAdult = or(
+    eq(invitations.createdByPersonId, identity.personId),
+    addressedToThisAdult,
+  );
   await tx
     .update(invitations)
     .set({ emailStatus: EMAIL_CANCELLED })
-    .where(and(eq(invitations.emailStatus, EMAIL_PENDING), addressedToThisAdult))
+    .where(and(eq(invitations.emailStatus, EMAIL_PENDING), createdByOrAddressedToThisAdult))
     .run();
-  await tx.update(invitations).set({ emailPayload: null }).where(addressedToThisAdult).run();
+  await tx
+    .update(invitations)
+    .set(CLEARED_EMAIL_SCHEDULE)
+    .where(createdByOrAddressedToThisAdult)
+    .run();
   await tx
     .update(invitations)
     .set({ status: ENDED, updatedAt: nowIso })

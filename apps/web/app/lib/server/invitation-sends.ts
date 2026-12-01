@@ -6,6 +6,7 @@ import {
   dropTableSql,
   eq,
   gt,
+  lt,
   lte,
   text,
 } from "@lesto/db";
@@ -23,10 +24,14 @@ import {
   EMAIL_SENT,
   emailErrorCode,
   emailRetryReport,
+  hasEmailAttemptLeft,
+  INLINE_SEND_TIMEOUT_MS,
   isLastEmailAttempt,
+  MAX_EMAIL_ATTEMPTS,
   nextEmailAttemptAt,
+  sendAfterCommit,
 } from "./email-status";
-import type { AfterResponse, EmailAttemptOutcome, EmailRetryReport } from "./email-status";
+import type { EmailAttemptOutcome, EmailRetryReport, SendOptions } from "./email-status";
 import type { InviteDeliverer, InviteDelivery } from "./invite-delivery";
 import { invitations } from "./invitations";
 import { accounts, people } from "./identity";
@@ -280,6 +285,17 @@ export async function invitationSendLimitReached(
   return personSends.length >= INVITATION_SENDS_PER_PERSON_PER_WINDOW;
 }
 
+/** A settled invitation email keeps no sealed payload and no next attempt. */
+export const CLEARED_EMAIL_SCHEDULE = { emailPayload: null, emailNextAttemptAt: null } as const;
+
+/** The batch statement that stops an invitation's email still owed: `pending` becomes `cancelled`. */
+export function cancelPendingEmail(db: Db, invitationId: string) {
+  return db
+    .update(invitations)
+    .set({ emailStatus: EMAIL_CANCELLED, ...CLEARED_EMAIL_SCHEDULE })
+    .where(and(eq(invitations.id, invitationId), eq(invitations.emailStatus, EMAIL_PENDING)));
+}
+
 export interface InvitationDeliveryIntent {
   readonly invitationId: string;
   readonly tokenHash: string;
@@ -303,7 +319,7 @@ export interface InvitationEmail {
   /** The send-log insert for the same batch. */
   recordSend(db: Db, intent: InvitationDeliveryIntent): BatchQuery<{ changes: number }>;
   /** Sends the committed invitation's email once: awaited, or after the response. */
-  sendAfterCommit(invitationId: string): Promise<void>;
+  sendAfterCommit(invitationId: string, sendOptions?: SendOptions): Promise<void>;
   /** Sends one pending invitation's email if it is due; never throws. */
   deliver(invitationId: string): Promise<EmailAttemptOutcome>;
   /** Claims up to a batch of due pending invitations and sends each once. */
@@ -316,8 +332,7 @@ export interface InvitationEmailOptions {
   readonly deliverer: InviteDeliverer;
   readonly cipher: InvitationPayloadCipher;
   readonly clock?: () => number;
-  /** Unset: `sendAfterCommit` awaits the send. */
-  readonly afterResponse?: AfterResponse;
+  readonly inlineSendTimeoutMs?: number;
   /** Receives only the invitation id; never the payload or its recipient. */
   readonly onEmailFailed?: (invitationId: string) => void;
   /** An unexpected error around a send (a database read); never a provider failure. */
@@ -400,18 +415,23 @@ export function createInvitationEmail(options: InvitationEmailOptions): Invitati
     attempts: number,
     emailStatus: typeof EMAIL_SENT | typeof EMAIL_FAILED | typeof EMAIL_CANCELLED,
     emailLastError: string | null,
-  ): Promise<void> {
-    await db
+  ): Promise<boolean> {
+    const settled = await db
       .update(invitations)
-      .set({ emailStatus, emailLastError, emailPayload: null })
+      .set({ emailStatus, emailLastError, ...CLEARED_EMAIL_SCHEDULE })
       .where(stillOwed(invitation, attempts))
       .run();
+    return settled.changes === 1;
   }
 
-  async function failForGood(invitation: InvitationRow, attempts: number, code: string) {
-    await settle(invitation, attempts, EMAIL_FAILED, code);
+  async function failForGood(
+    invitation: InvitationRow,
+    attempts: number,
+    code: string | null,
+  ): Promise<EmailAttemptOutcome> {
+    if (!(await settle(invitation, attempts, EMAIL_FAILED, code))) return "skipped";
     reportFailed(invitation.id);
-    return "failed" as const;
+    return "failed";
   }
 
   async function cancel(invitation: InvitationRow, attempts: number) {
@@ -425,6 +445,9 @@ export function createInvitationEmail(options: InvitationEmailOptions): Invitati
     if (invitation.status !== "pending" || invitation.expiresAt <= nowIso || payload === null) {
       return cancel(invitation, invitation.emailAttempts);
     }
+    if (!hasEmailAttemptLeft(invitation.emailAttempts)) {
+      return failForGood(invitation, invitation.emailAttempts, invitation.emailLastError);
+    }
 
     const attempts = invitation.emailAttempts + 1;
     const claim = await db
@@ -433,6 +456,7 @@ export function createInvitationEmail(options: InvitationEmailOptions): Invitati
       .where(
         and(
           stillOwed(invitation, invitation.emailAttempts),
+          lt(invitations.emailAttempts, MAX_EMAIL_ATTEMPTS),
           eq(invitations.status, "pending"),
           gt(invitations.expiresAt, nowIso),
           lte(invitations.emailNextAttemptAt, nowIso),
@@ -522,11 +546,12 @@ export function createInvitationEmail(options: InvitationEmailOptions): Invitati
         createdAt: new Date(clock()).toISOString(),
       });
     },
-    async sendAfterCommit(invitationId) {
-      const sending = deliver(invitationId);
-      if (options.afterResponse === undefined) await sending;
-      else options.afterResponse(sending);
-    },
+    sendAfterCommit: (invitationId, sendOptions = {}) =>
+      sendAfterCommit(
+        deliver(invitationId),
+        sendOptions,
+        options.inlineSendTimeoutMs ?? INLINE_SEND_TIMEOUT_MS,
+      ),
     deliver: (invitationId) => deliver(invitationId),
     async retryPendingEmail(nowMs = clock()) {
       const due = await db

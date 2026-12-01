@@ -1,6 +1,6 @@
 import type { RecipientBinding } from "@snackday/domain";
 
-import { PermanentEmailError } from "./email";
+import { MAX_RECIPIENTS_PER_EMAIL, PermanentEmailError } from "./email";
 import type { EmailTransport } from "./email";
 import type { InviteDeliverer, InviteDelivery } from "./invite-delivery";
 import { INVITATION_TTL_MS } from "./invitations";
@@ -70,9 +70,6 @@ export function invitationEmailText(delivery: InviteDelivery, link: string): str
 export function emailInviteDeliverer(options: EmailInviteDelivererOptions): InviteDeliverer {
   return {
     async deliver(delivery) {
-      if (delivery.idempotencyKey === undefined) {
-        throw new PermanentEmailError("Invitation email requires an idempotency key.");
-      }
       const addresses = await options.recipientEmails(delivery.recipient);
       if (addresses.length === 0) {
         throw new PermanentEmailError("Invitation recipient has no verified email address.");
@@ -81,14 +78,11 @@ export function emailInviteDeliverer(options: EmailInviteDelivererOptions): Invi
         delivery.inviteUrl,
         delivery.linkOrigin ?? options.publicBaseUrl,
       ).toString();
-      for (const address of addresses) {
-        await options.transport.send({
-          to: address,
-          subject: INVITATION_EMAIL_SUBJECT,
-          text: invitationEmailText(delivery, link),
-          idempotencyKey: `${delivery.idempotencyKey}:${address}`,
-        });
-      }
+      await options.transport.send({
+        to: addresses.slice(0, MAX_RECIPIENTS_PER_EMAIL),
+        subject: INVITATION_EMAIL_SUBJECT,
+        text: invitationEmailText(delivery, link),
+      });
     },
 
     currentLink() {

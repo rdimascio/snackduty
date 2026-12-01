@@ -32,6 +32,10 @@ export function isLastEmailAttempt(attempts: number): boolean {
   return attempts >= MAX_EMAIL_ATTEMPTS;
 }
 
+export function hasEmailAttemptLeft(attempts: number): boolean {
+  return attempts < MAX_EMAIL_ATTEMPTS;
+}
+
 const STORABLE_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/u;
 export const TYPE_ERROR_CODE = "TypeError";
 export const UNKNOWN_ERROR_CODE = "Error";
@@ -65,8 +69,37 @@ export function emailRetryReport(outcomes: readonly EmailAttemptOutcome[]): Emai
   };
 }
 
-/**
- * Runs `work` after the response: inside a Worker through `ctx.waitUntil`,
- * elsewhere by awaiting it before the response returns.
- */
+/** Runs `work` after the response; inside a Worker this is the request's `ctx.waitUntil`. */
 export type AfterResponse = (work: Promise<unknown>) => void;
+
+/** The current request's {@link AfterResponse}, or undefined outside a Worker request. */
+export type CurrentAfterResponse = () => AfterResponse | undefined;
+
+export interface SendOptions {
+  /** Unset: the request waits for the send, at most `inlineSendTimeoutMs`. */
+  readonly afterResponse?: AfterResponse | undefined;
+}
+
+/** How long a request waits for its own first send before it answers anyway. */
+export const INLINE_SEND_TIMEOUT_MS = 5_000;
+
+/** Hands the first send to the request's `afterResponse`, or waits for it at most `timeoutMs`. */
+export async function sendAfterCommit(
+  sending: Promise<unknown>,
+  options: SendOptions,
+  timeoutMs: number,
+): Promise<void> {
+  if (options.afterResponse !== undefined) {
+    options.afterResponse(sending);
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+  });
+  try {
+    await Promise.race([sending, timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

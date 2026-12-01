@@ -231,7 +231,7 @@ describe("invitation email delivery", () => {
     expect(invited.status).toBe(201);
 
     const invitation = transport.messages.at(-1);
-    expect(invitation?.to).toBe("helper@example.test");
+    expect(invitation?.to).toEqual(["helper@example.test"]);
     expect(invitation?.subject).toBe("Your Snackday team invitation");
     expect(invitation?.text).toContain('Team: "Falcons"');
     expect(invitation?.text).toContain('Invited by: "Olive Owner"');

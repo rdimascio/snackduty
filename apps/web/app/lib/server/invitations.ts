@@ -25,8 +25,9 @@ import { verifiedIdentityEmails, verifiedRecipientEmails } from "./authenticatio
 import { accounts, authenticatedAdult, people } from "./identity";
 import type { AdultIdentity } from "./identity";
 import type { InvitedRole, InviteDeliverer } from "./invite-delivery";
-import { EMAIL_SENT } from "./email-status";
+import type { CurrentAfterResponse } from "./email-status";
 import {
+  cancelPendingEmail,
   INVITATION_SENDS_PER_PERSON_PER_WINDOW,
   INVITATION_SENDS_PER_TEAM_PER_WINDOW,
   invitationSendLimitReached,
@@ -106,7 +107,7 @@ export const invitations = defineTable("invitations", {
     () => guardianRelationships.id,
   ),
   acceptAttemptId: text("accept_attempt_id"),
-  emailStatus: text("email_status").notNull().default(EMAIL_SENT),
+  emailStatus: text("email_status").notNull(),
   emailAttempts: integer("email_attempts").notNull().default(0),
   emailLastError: text("email_last_error"),
   emailNextAttemptAt: text("email_next_attempt_at"),
@@ -453,6 +454,7 @@ async function recipientMatches(
 export interface InvitationRouteOptions {
   readonly clock?: () => number;
   readonly email?: InvitationEmail;
+  readonly currentAfterResponse?: CurrentAfterResponse;
   readonly verifiedEmails?: (db: Db, personId: string) => Promise<readonly string[]>;
 }
 
@@ -760,7 +762,9 @@ async function createInvitation(
   }
   // Delivery happens AFTER the batch commits, so a rolled-back invitation can
   // never have leaked a live link.
-  await email.sendAfterCommit(outcome.row.id);
+  await email.sendAfterCommit(outcome.row.id, {
+    afterResponse: options.currentAfterResponse?.(),
+  });
   const link = deliverer.environment === "development" ? inviteUrlFor(token) : undefined;
 
   return c.json(
@@ -929,7 +933,9 @@ async function resendInvitation(
   if (outcome === "not-pending") return c.json(invitationNotPending, 409);
   if (outcome === "limit") return c.json(invitationLimitReached, 429);
   if (outcome === "invalid-recipient") return c.json(invitationRecipientInvalid, 422);
-  await email.sendAfterCommit(outcome.row.id);
+  await email.sendAfterCommit(outcome.row.id, {
+    afterResponse: options.currentAfterResponse?.(),
+  });
 
   const link = deliverer.environment === "development" ? inviteUrlFor(token) : undefined;
 
@@ -975,6 +981,7 @@ async function writeInvitationRevoke(
           .update(invitations)
           .set({ status: REVOKED, updatedAt: nowIso })
           .where(and(eq(invitations.id, row.id), eq(invitations.status, PENDING))),
+        cancelPendingEmail(db, row.id),
       ],
     );
   } catch (error) {
@@ -1397,6 +1404,7 @@ async function writeInvitationAccept(request: AcceptRequest) {
           ),
         ),
       abortUnless(invitationHolds(row.id, { status: ACCEPTED, acceptAttemptId: attemptId })),
+      cancelPendingEmail(db, row.id),
       abortUnless(recipientPinned),
       ...membershipWrites,
       ...guardian.writes,

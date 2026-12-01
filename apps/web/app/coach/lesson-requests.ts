@@ -6,6 +6,7 @@ import {
   dropTableSql,
   eq,
   integer,
+  lt,
   lte,
   text,
 } from "@lesto/db";
@@ -20,13 +21,17 @@ import {
   EMAIL_SENT,
   emailErrorCode,
   emailRetryReport,
+  hasEmailAttemptLeft,
+  INLINE_SEND_TIMEOUT_MS,
   isLastEmailAttempt,
+  MAX_EMAIL_ATTEMPTS,
   nextEmailAttemptAt,
+  sendAfterCommit,
 } from "../lib/server/email-status";
 import type {
-  AfterResponse,
   EmailAttemptOutcome,
   EmailRetryReport,
+  SendOptions,
 } from "../lib/server/email-status";
 import { quotedEmailText } from "../lib/server/invite-email";
 import { BOOKING_FIELD_MAX_LENGTH } from "./booking-form";
@@ -64,7 +69,7 @@ const lessonRequestOutboxV019 = defineTable("lesson_request_outbox", {
 
 export const lessonRequests = defineTable("lesson_requests", {
   ...lessonRequestColumnsV019,
-  emailStatus: text("email_status").notNull().default(EMAIL_SENT),
+  emailStatus: text("email_status").notNull(),
   emailAttempts: integer("email_attempts").notNull().default(0),
   emailLastError: text("email_last_error"),
   emailNextAttemptAt: text("email_next_attempt_at"),
@@ -136,7 +141,7 @@ export interface LessonRequestDelivery {
 
 export interface LessonRequestOperations {
   /** Stores the request as `pending` in one insert, then sends its email once. */
-  record(request: LessonRequestInput): Promise<string>;
+  record(request: LessonRequestInput, sendOptions?: SendOptions): Promise<string>;
   /** Sends one pending request's email if it is due; never throws. */
   deliver(id: string): Promise<EmailAttemptOutcome>;
   /** Claims up to a batch of due pending requests and sends each once. */
@@ -148,16 +153,11 @@ export interface LessonRequestOptions {
   readonly dialect?: Dialect;
   readonly clock?: () => number;
   readonly delivery?: LessonRequestDelivery;
-  /** Unset: `record` awaits the first send before it returns. */
-  readonly afterResponse?: AfterResponse;
+  readonly inlineSendTimeoutMs?: number;
   /** Receives only the request id; never the request or its contents. */
   readonly onEmailFailed?: (lessonRequestId: string) => void;
   /** An unexpected error around a send (a database read); never a provider failure. */
   readonly onDeliveryError: (error: unknown) => void;
-}
-
-function deliveryKey(lessonRequestId: string): string {
-  return `lesson-request:${lessonRequestId}`;
 }
 
 function lessonTypeName(id: string): string {
@@ -218,11 +218,23 @@ export function createLessonRequestOperations(
     );
   }
 
+  async function failAtCap(request: LessonRequestRow): Promise<EmailAttemptOutcome> {
+    const settled = await db
+      .update(lessonRequests)
+      .set({ emailStatus: EMAIL_FAILED })
+      .where(stillClaimed(request.id, request.emailAttempts))
+      .run();
+    if (settled.changes !== 1) return "skipped";
+    reportFailed(request.id);
+    return "failed";
+  }
+
   async function attempt(
     request: LessonRequestRow,
     delivery: LessonRequestDelivery,
     nowMs: number,
   ): Promise<EmailAttemptOutcome> {
+    if (!hasEmailAttemptLeft(request.emailAttempts)) return failAtCap(request);
     const nowIso = new Date(nowMs).toISOString();
     const attempts = request.emailAttempts + 1;
     const claim = await db
@@ -231,6 +243,7 @@ export function createLessonRequestOperations(
       .where(
         and(
           stillClaimed(request.id, request.emailAttempts),
+          lt(lessonRequests.emailAttempts, MAX_EMAIL_ATTEMPTS),
           lte(lessonRequests.emailNextAttemptAt, nowIso),
         ),
       )
@@ -243,7 +256,6 @@ export function createLessonRequestOperations(
         subject: LESSON_REQUEST_EMAIL_SUBJECT,
         text: lessonRequestEmailText(request),
         replyTo: request.parentEmail,
-        idempotencyKey: deliveryKey(request.id),
       });
     } catch (error) {
       const failed = isLastEmailAttempt(attempts);
@@ -285,7 +297,7 @@ export function createLessonRequestOperations(
   }
 
   return {
-    async record(input) {
+    async record(input, sendOptions = {}) {
       const id = `lesson_request_${crypto.randomUUID()}`;
       const createdAt = new Date(clock()).toISOString();
       await db
@@ -300,9 +312,11 @@ export function createLessonRequestOperations(
           emailNextAttemptAt: createdAt,
         })
         .run();
-      const sending = deliver(id);
-      if (options.afterResponse === undefined) await sending;
-      else options.afterResponse(sending);
+      await sendAfterCommit(
+        deliver(id),
+        sendOptions,
+        options.inlineSendTimeoutMs ?? INLINE_SEND_TIMEOUT_MS,
+      );
       return id;
     },
     deliver: (id) => deliver(id),

@@ -877,7 +877,7 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
     const sent: string[] = [];
     const counting: EmailTransport = {
       send(message) {
-        sent.push(message.idempotencyKey);
+        sent.push([message.to].flat().join(","));
         return Promise.resolve();
       },
     };
@@ -903,7 +903,7 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
     );
 
     expect(reports.map((report) => report.claimed).toSorted()).toEqual([0, 1]);
-    expect(sent).toEqual([`lesson-request:${id}`]);
+    expect(sent).toEqual(["coach@example.test"]);
     expect(
       await runtime.sql
         .prepare("SELECT email_status, email_attempts FROM lesson_requests WHERE id = ?")

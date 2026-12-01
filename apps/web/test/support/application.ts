@@ -1,6 +1,8 @@
 import type { SqlDatabase } from "@lesto/db";
 import { openSqlite } from "@lesto/runtime";
+import type { LessonRequestDelivery } from "../../app/coach/lesson-requests";
 import { buildApp, createApplication } from "../../app/lib/server/composition";
+import type { CurrentAfterResponse } from "../../app/lib/server/email-status";
 import { identityServices } from "../../app/lib/server/identity";
 import { devInviteDeliverer } from "../../app/lib/server/invite-delivery";
 import type { InviteDeliverer } from "../../app/lib/server/invite-delivery";
@@ -12,6 +14,9 @@ export async function testApplication(
   options: {
     readonly wrapSql?: (sql: SqlDatabase) => SqlDatabase;
     readonly inviteDelivery?: InviteDeliverer;
+    readonly lessonRequestDelivery?: LessonRequestDelivery;
+    readonly currentAfterResponse?: CurrentAfterResponse;
+    readonly inlineSendTimeoutMs?: number;
   } = {},
 ) {
   const { db: opened } = await openSqlite(":memory:");
@@ -27,6 +32,15 @@ export async function testApplication(
     developmentSignIn: true,
     inviteDelivery: options.inviteDelivery ?? devInviteDelivery,
     invitationCipher: aesGcmInvitationPayloadCipher(new Uint8Array(32).fill(7)),
+    ...(options.lessonRequestDelivery === undefined
+      ? {}
+      : { lessonRequestDelivery: options.lessonRequestDelivery }),
+    ...(options.currentAfterResponse === undefined
+      ? {}
+      : { currentAfterResponse: options.currentAfterResponse }),
+    ...(options.inlineSendTimeoutMs === undefined
+      ? {}
+      : { inlineSendTimeoutMs: options.inlineSendTimeoutMs }),
   });
   return {
     default: config,

@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import { cloudflareEmailTransport } from "../app/lib/server/cloudflare-email";
 import type { CloudflareEmailMessage, SendEmailBinding } from "../app/lib/server/cloudflare-email";
-import { PermanentEmailError, recordingEmailTransport } from "../app/lib/server/email";
+import {
+  MAX_RECIPIENTS_PER_EMAIL,
+  PermanentEmailError,
+  recordingEmailTransport,
+} from "../app/lib/server/email";
 import { emailErrorCode } from "../app/lib/server/email-status";
 import { emailInviteDeliverer, quotedEmailName } from "../app/lib/server/invite-email";
 import type { InviteDelivery } from "../app/lib/server/invite-delivery";
@@ -11,7 +15,6 @@ const message = {
   to: "coach@example.test",
   subject: "Subject",
   text: "Body with https://staging.snackduty.test/sign-in#secret",
-  idempotencyKey: "sign-in:email_sign_in_1",
 };
 
 function recordingBinding(failure?: unknown) {
@@ -88,7 +91,7 @@ describe("email invite deliverer", () => {
     inviteUrl: "/invite#token",
   };
 
-  it("sends to every verified address of a confirmed person with a per-address key", async () => {
+  it("sends one message to every verified address of a confirmed person", async () => {
     const transport = recordingEmailTransport();
     const deliverer = emailInviteDeliverer({
       transport,
@@ -97,15 +100,63 @@ describe("email invite deliverer", () => {
     });
 
     await deliverer.deliver(delivery);
-    await deliverer.deliver(delivery);
 
-    expect(transport.messages.map((sent) => [sent.to, sent.idempotencyKey])).toEqual([
-      ["a@example.test", "invitation:invitation_1:hash:a@example.test"],
-      ["b@example.test", "invitation:invitation_1:hash:b@example.test"],
+    expect(transport.messages.map((sent) => sent.to)).toEqual([
+      ["a@example.test", "b@example.test"],
     ]);
     expect(transport.messages[0]?.text).toContain("https://staging.snackduty.test/invite#token");
+    expect(transport.messages[0]?.replyTo).toBeUndefined();
     expect(deliverer.currentLink("invitation_1")).toBeUndefined();
-    expect(transport.messages.map((sent) => sent.replyTo)).toEqual([undefined, undefined]);
+  });
+
+  it("gives each address exactly one message when a send fails and is retried", async () => {
+    let calls = 0;
+    const received: string[] = [];
+    const deliverer = emailInviteDeliverer({
+      transport: {
+        send(message) {
+          calls += 1;
+          if (calls === 2) return Promise.reject(new Error("second send failed"));
+          received.push(...[message.to].flat());
+          return Promise.resolve();
+        },
+      },
+      publicBaseUrl: new URL("https://staging.snackduty.test"),
+      recipientEmails: () => Promise.resolve(["a@example.test", "b@example.test"]),
+    });
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const failed = await deliverer.deliver(delivery).then(
+        () => false,
+        () => true,
+      );
+      if (!failed) break;
+    }
+
+    expect(received.toSorted()).toEqual(["a@example.test", "b@example.test"]);
+  });
+
+  it("sends a verified address list in one binding call, capped at the binding limit", async () => {
+    const sent: CloudflareEmailMessage[] = [];
+    const addresses = Array.from({ length: 60 }, (_, index) => `adult${index}@example.test`);
+    const deliverer = emailInviteDeliverer({
+      transport: cloudflareEmailTransport({
+        binding: {
+          send(value) {
+            sent.push(value);
+            return Promise.resolve({ messageId: "message_1" });
+          },
+        },
+        from: "team@mail.snackduty.test",
+      }),
+      publicBaseUrl: new URL("https://staging.snackduty.test"),
+      recipientEmails: () => Promise.resolve(addresses),
+    });
+
+    await deliverer.deliver(delivery);
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.to).toEqual(addresses.slice(0, MAX_RECIPIENTS_PER_EMAIL));
   });
 
   it("keeps user-typed names on one quoted line with no live links", () => {

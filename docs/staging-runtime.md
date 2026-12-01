@@ -22,13 +22,14 @@ The runtime fails closed:
 - `SNACKDAY_PUBLIC_BASE_URL` must be a credential-free HTTPS origin.
 - Development sign-in is disabled in composition and `/api/dev/*` is withheld at
   the serving boundary.
-- Invitation create/resend returns 503 until an email transport adapter and
-  `SNACKDAY_INVITATION_OUTBOX_KEY` are configured. This runtime has no email
-  provider of its own; the Cloudflare Worker sends through its `send_email`
-  binding. It never reports a memory-only delivery as success.
-- Email-link sign-in (`/sign-in`, `POST /api/auth/email/start`, `/preview` and
-  `/verify`) answers 503 until email is configured. Apple sign-in
-  is enabled only when `SNACKDAY_APPLE_CLIENT_ID` is set.
+- This runtime has no email provider. Email sign-in, invitation email and
+  lesson request email stay off until the Cloudflare Worker entry lands and sends
+  through its `send_email` binding. Lesson requests are still stored, as
+  `pending` rows that wait for the Worker's Cron Trigger.
+- Invitation create/resend returns 503 and email-link sign-in (`/sign-in`,
+  `POST /api/auth/email/start`, `/preview` and `/verify`) answers 503. Neither
+  reports a memory-only delivery as success.
+- Apple sign-in is enabled only when `SNACKDAY_APPLE_CLIENT_ID` is set.
 - Calendar bearer-token routes remain withheld until every upstream proxy log is
   configured and verified to avoid request paths. Set
   `SNACKDAY_UPSTREAM_CREDENTIAL_PATH_LOGGING_SAFE=true` only after that verification.
@@ -36,17 +37,17 @@ The runtime fails closed:
 
 ## Required configuration
 
-| Variable                                         | Example                        | Requirement                                                                       |
-| ------------------------------------------------ | ------------------------------ | --------------------------------------------------------------------------------- |
-| `SNACKDAY_RUNTIME_MODE`                          | `staging`                      | Explicitly `staging` or `production`                                              |
-| `LESTO_DB`                                       | `/data/snackduty/snackduty.db` | Absolute path on the mounted persistent volume                                    |
-| `SNACKDAY_PUBLIC_BASE_URL`                       | `https://staging.example.com`  | Public HTTPS origin, without credentials/query/fragment                           |
-| `SNACKDAY_APPLE_CLIENT_ID`                       | `com.snackday.app`             | Optional exact registered Apple token audience; unset disables Apple sign-in      |
-| `SNACKDAY_INVITATION_OUTBOX_KEY`                 | Secret store only              | Canonical base64 32-byte encryption key, required when email is configured        |
-| `SNACKDAY_COACH_REQUEST_TO`                      | `coach@example.com`            | Optional; one address for coach lesson request emails; unset stores requests only |
-| `HOST`                                           | `0.0.0.0`                      | Optional; defaults to `0.0.0.0`                                                   |
-| `PORT`                                           | `3000`                         | Optional; defaults to `3000`                                                      |
-| `SNACKDAY_UPSTREAM_CREDENTIAL_PATH_LOGGING_SAFE` | `false`                        | Optional explicit Boolean; defaults to false                                      |
+| Variable                                         | Example                        | Requirement                                                                  |
+| ------------------------------------------------ | ------------------------------ | ---------------------------------------------------------------------------- |
+| `SNACKDAY_RUNTIME_MODE`                          | `staging`                      | Explicitly `staging` or `production`                                         |
+| `LESTO_DB`                                       | `/data/snackduty/snackduty.db` | Absolute path on the mounted persistent volume                               |
+| `SNACKDAY_PUBLIC_BASE_URL`                       | `https://staging.example.com`  | Public HTTPS origin, without credentials/query/fragment                      |
+| `SNACKDAY_APPLE_CLIENT_ID`                       | `com.snackday.app`             | Optional exact registered Apple token audience; unset disables Apple sign-in |
+| `SNACKDAY_INVITATION_OUTBOX_KEY`                 | Secret store only              | Optional canonical base64 32-byte key that seals pending invitation email    |
+| `SNACKDAY_COACH_REQUEST_TO`                      | `coach@example.com`            | Optional; coach address for lesson request email; no email is sent from here |
+| `HOST`                                           | `0.0.0.0`                      | Optional; defaults to `0.0.0.0`                                              |
+| `PORT`                                           | `3000`                         | Optional; defaults to `3000`                                                 |
+| `SNACKDAY_UPSTREAM_CREDENTIAL_PATH_LOGGING_SAFE` | `false`                        | Optional explicit Boolean; defaults to false                                 |
 
 `bun run runtime:serve` starts this runtime; runtime sources are included in the
 web TypeScript project. The configured Apple audience creates the real Apple JWKS

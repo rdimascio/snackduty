@@ -2,7 +2,7 @@ import type { EmailTransport } from "./email";
 
 /** The structured message the Cloudflare `send_email` binding accepts. */
 export interface CloudflareEmailMessage {
-  readonly to: string;
+  readonly to: string | readonly string[];
   readonly from: string;
   readonly subject: string;
   readonly text: string;
