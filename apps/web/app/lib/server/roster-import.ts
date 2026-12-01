@@ -57,7 +57,8 @@ import {
   seasonChildIdentityKeys,
 } from "./roster";
 import { withRosterNameKeyBackstop } from "./roster-name-keys";
-import { manageableActiveTeam, seasons } from "./teams";
+import { manageableActiveTeam, requestTeamScope, seasons } from "./teams";
+import type { TeamScope } from "./teams";
 
 /** How many guardian slots one CSV row may carry. */
 export const MAX_GUARDIANS_PER_ROW = 4;
@@ -453,8 +454,12 @@ export function previewImport(csv: string, existingKeys: ReadonlySet<string>): P
 // ---------------------------------------------------------------------------
 
 /** The team+season this import targets, or undefined — the 404-hiding seam. */
-async function manageableSeason(tx: Db, c: { teamId: string; seasonId: string }, personId: string) {
-  const team = await manageableActiveTeam(tx, c.teamId, personId);
+async function manageableSeason(
+  tx: Db,
+  c: TeamScope & { readonly seasonId: string },
+  personId: string,
+) {
+  const team = await manageableActiveTeam(tx, c, personId);
   if (team === undefined) return undefined;
 
   const season = await tx
@@ -477,7 +482,7 @@ async function previewRosterImport(
   const input = c.valid(importPreviewInputSchema);
   const target = await manageableSeason(
     db,
-    { teamId: c.param("teamId"), seasonId: c.param("seasonId") },
+    { ...(await requestTeamScope(db, c, c.param("teamId"))), seasonId: c.param("seasonId") },
     identity.person.id,
   );
   if (target === undefined) return c.json(teamNotFound, 404);
@@ -525,12 +530,13 @@ async function commitRosterImport(
   }
   const rows = parsedRows.flatMap((parsed) => (parsed.success ? [parsed.data] : []));
 
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
   const outcome = await withRosterNameKeyBackstop(
     () =>
       db.transaction(async (tx) => {
         const target = await manageableSeason(
           tx,
-          { teamId: c.param("teamId"), seasonId: c.param("seasonId") },
+          { ...scope, seasonId: c.param("seasonId") },
           identity.person.id,
         );
         if (target === undefined) return null;

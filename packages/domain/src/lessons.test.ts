@@ -25,16 +25,19 @@ const account = accountSchema.parse({
 const actor = { accountId: account.id, personId: account.personId };
 const teamId = teamIdSchema.parse("team_band");
 const seasonId = seasonIdSchema.parse("season_band");
+const organizationId = "org_band";
 
 function persistedTeam(role: string): PolicyContext {
   return {
     account,
-    target: { teamId, seasonId },
+    target: { teamId, seasonId, organizationId },
     team: {
       id: teamId,
       status: "active",
       createdByPersonId: role === "owner" ? actor.personId : "person_team_creator",
+      organizationId,
     },
+    organization: { id: organizationId, status: "active" },
     season: { id: seasonId, teamId, status: "active" },
     teamMemberships: [{ teamId, personId: actor.personId, role, status: "active" }],
     memberships: [],

@@ -306,7 +306,11 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
     });
     expect(seasonResponse.status).toBe(201);
     const { season } = z.object({ season: entity }).parse(JSON.parse(seasonResponse.body));
-    const actor = { accountId: "account_owner", personId: "person_owner" };
+    const actor = {
+      accountId: "account_owner",
+      personId: "person_owner",
+      organizationId: SNACKDAY_ORGANIZATION_ID,
+    };
     const input = {
       teamId: team.id,
       seasonId: season.id,

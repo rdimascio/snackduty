@@ -24,6 +24,11 @@ export interface InviteDelivery {
   readonly invitedRole: InvitedRole;
   readonly recipient: RecipientBinding;
   readonly inviteUrl: string;
+  /**
+   * The HTTPS origin of the team organization's stored primary host. Absent
+   * for the fallback organization, whose links use the configured public base URL.
+   */
+  readonly linkOrigin?: string | undefined;
 }
 
 export interface InviteDeliverer {

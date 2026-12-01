@@ -213,6 +213,44 @@ export async function tenantForHost(
   return (await resolveTenant(db, host, cache)) ?? fallbackTenant(db, cache);
 }
 
+/**
+ * The HTTPS origin links to an organization's pages use: its stored active
+ * primary host, never a request's `Host` header. The fallback organization
+ * returns `undefined`, so its links keep the configured public base URL,
+ * which also covers staging and test hosts.
+ */
+export async function organizationLinkOrigin(
+  db: Db,
+  organizationId: string,
+): Promise<string | undefined> {
+  if (organizationId === FALLBACK_ORGANIZATION_ID) return undefined;
+  const primary = await db
+    .select()
+    .from(organizationHostnames)
+    .where(
+      and(
+        eq(organizationHostnames.organizationId, organizationId),
+        eq(organizationHostnames.isPrimary, PRIMARY_HOSTNAME),
+        eq(organizationHostnames.status, ACTIVE),
+      ),
+    )
+    .get();
+  return primary === undefined ? undefined : `https://${primary.hostname}`;
+}
+
+export interface HostHeaderSource {
+  header(name: string): string | undefined;
+}
+
+/**
+ * The organization a request's `Host` header names, the only source of the
+ * organization every team read and write is scoped to. It shares the router's
+ * per-`Db` cache, so it reads no table on a warm host.
+ */
+export async function requestOrganizationId(db: Db, request: HostHeaderSource): Promise<string> {
+  return (await tenantForHost(db, request.header("host"))).organizationId;
+}
+
 /** The last tenant resolved for a host, or `undefined` when it has not been resolved. Never reads. */
 export function peekTenant(host: string | undefined, cache: TenantCache): Tenant | undefined {
   const entry = cache.peek(hostName(host));

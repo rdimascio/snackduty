@@ -2,6 +2,7 @@ import type { SqlDatabase } from "@lesto/db";
 import { createApp } from "@lesto/kernel";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
+import { COACH_ORGANIZATION_ID, SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { batchInterference } from "./support/batch-interference";
 
 process.env.LESTO_DB = ":memory:";
@@ -721,5 +722,128 @@ describe("cancel occurrence guard holds when another cancel lands first", () => 
         .prepare("SELECT cancelled_reason FROM event_occurrences WHERE id = ?")
         .get([fixture.occurrenceId]),
     ).toEqual({ cancelled_reason: "Field closed" });
+  });
+});
+
+function moveTeamToCoachOrganization(fixture: Fixture) {
+  return async (sql: SqlDatabase) => {
+    await sql
+      .prepare("UPDATE teams SET organization_id = ? WHERE id = ?")
+      .run([COACH_ORGANIZATION_ID, fixture.teamId]);
+  };
+}
+
+function setSnackdayStatus(status: string) {
+  return async (sql: SqlDatabase) => {
+    await sql
+      .prepare("UPDATE organizations SET status = ? WHERE id = ?")
+      .run([status, SNACKDAY_ORGANIZATION_ID]);
+  };
+}
+
+const archiveSnackday = setSnackdayStatus("archived");
+const restoreSnackday = setSnackdayStatus("active");
+
+describe("a write refuses when the team leaves the request organization between the check and the write", () => {
+  it("refuses a claim when the team moves to another organization first", async () => {
+    const fixture = await buildFixture();
+    const slotId = await createSlot(fixture);
+
+    between.beforeNextBatch("UPDATE duty_slots", moveTeamToCoachOrganization(fixture));
+    const response = await slotAction(fixture, fixture.adultCookie, slotId, "claim");
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(404);
+    expect(json(response)).toEqual({ error: "team not found" });
+    expect(await assigneeOf(slotId)).toBeNull();
+  });
+
+  it("creates no slot when the organization is archived first", async () => {
+    const fixture = await buildFixture();
+
+    try {
+      between.beforeNextBatch("INSERT INTO duty_slots", archiveSnackday);
+      const response = await app.handle("POST", slotsPath(fixture), {
+        headers: { ...sameOrigin, cookie: fixture.ownerCookie },
+        body: { label: "Bring fruit" },
+      });
+
+      expect(between.firedCount()).toBe(1);
+      expect(response.status).toBe(404);
+      expect(json(response)).toEqual({ error: "team not found" });
+      expect(await slotCount()).toEqual({ count: 0 });
+    } finally {
+      await restoreSnackday(config.db);
+    }
+  });
+
+  it("records no attendance when the team moves to another organization first", async () => {
+    const fixture = await buildFixture();
+    await linkAdultAsGuardian(fixture, ["participant.read", "participant.manage"]);
+
+    between.beforeNextBatch("INSERT INTO event_attendance", moveTeamToCoachOrganization(fixture));
+    const response = await recordAsAdult(fixture, "yes");
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(404);
+    expect(json(response)).toEqual({ error: "team not found" });
+    expect(await attendanceStatuses()).toEqual([]);
+  });
+
+  it("leaves the occurrence scheduled when the organization is archived first", async () => {
+    const fixture = await buildFixture();
+
+    try {
+      between.beforeNextBatch("UPDATE event_occurrences", archiveSnackday);
+      const response = await app.handle(
+        "POST",
+        `/api/teams/${fixture.teamId}/occurrences/${fixture.occurrenceId}/cancel`,
+        { headers: { ...sameOrigin, cookie: fixture.ownerCookie }, body: { reason: "Rain" } },
+      );
+
+      expect(between.firedCount()).toBe(1);
+      expect(response.status).toBe(404);
+      expect(json(response)).toEqual({ error: "team not found" });
+      expect(await occurrenceState(fixture)).toEqual({
+        status: "scheduled",
+        cancelled_reason: null,
+      });
+    } finally {
+      await restoreSnackday(config.db);
+    }
+  });
+
+  it("creates no event when the team moves to another organization first", async () => {
+    const fixture = await buildFixture();
+    const seriesBefore = await config.db
+      .prepare("SELECT COUNT(*) AS count FROM event_series")
+      .get();
+
+    between.beforeNextBatch("batch_guard", moveTeamToCoachOrganization(fixture));
+    const response = await app.handle(
+      "POST",
+      `/api/teams/${fixture.teamId}/seasons/${fixture.seasonId}/events`,
+      {
+        headers: { ...sameOrigin, cookie: fixture.ownerCookie },
+        body: {
+          title: "Sunday game",
+          kind: "game",
+          schedule: {
+            timeZone: "UTC",
+            localTime: "12:00",
+            durationMinutes: 60,
+            frequency: "once",
+            startDate: dateDaysFromNow(12),
+          },
+        },
+      },
+    );
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(404);
+    expect(json(response)).toEqual({ error: "team not found" });
+    expect(await config.db.prepare("SELECT COUNT(*) AS count FROM event_series").get()).toEqual(
+      seriesBefore,
+    );
   });
 });

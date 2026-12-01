@@ -81,7 +81,7 @@ function isDestructuredDbMethod(node: ts.Node): boolean {
   return (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) && DB_METHODS.has(key.text);
 }
 
-function ownerName(node: ts.Node): string {
+export function ownerName(node: ts.Node): string {
   for (let current = node.parent; current !== undefined; current = current.parent) {
     if (
       (ts.isFunctionDeclaration(current) || ts.isMethodDeclaration(current)) &&

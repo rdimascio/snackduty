@@ -3,11 +3,13 @@ import type { Page } from "playwright-core";
 
 import { cardWriteRows, correctAnswer, lessonAnswersPath } from "./support/lessons";
 import { CHILDREN, FALCONS, expectHtmlLacks, main, seededBirthDates } from "./support/pages";
-import { useScenario } from "./support/scenario";
+import { SEED_TEAMS_IN_BALLPLAYER_SQL, useScenario } from "./support/scenario";
 import { asRole, refused } from "./support/session";
 import type { Role, RoleSession } from "./support/session";
 
 setDefaultTimeout(90_000);
+
+const BALLPLAYER_SCENARIO = { extraSql: SEED_TEAMS_IN_BALLPLAYER_SQL };
 
 const READ_ONLY_LABEL =
   "Cards for players you coach are read only. Only a player's guardian can add to their card.";
@@ -96,7 +98,7 @@ async function signOutFromApp(session: RoleSession): Promise<void> {
 
 for (const role of ["head-coach", "co-coach"] as const) {
   describe(`ballplayer as coach (${role})`, () => {
-    const scenario = useScenario();
+    const scenario = useScenario(BALLPLAYER_SCENARIO);
 
     test("signs in from the /app panel, sees a read-only card for every rostered child, and signs out", async () => {
       await asRole(
@@ -168,7 +170,7 @@ for (const role of ["head-coach", "co-coach"] as const) {
 }
 
 describe("ballplayer as guardian of two (parent)", () => {
-  const scenario = useScenario();
+  const scenario = useScenario(BALLPLAYER_SCENARIO);
 
   test("signs in from the /app panel, sees only their two children's cards with no read-only label, and signs out", async () => {
     await asRole(
@@ -227,7 +229,7 @@ const CARD_REFUSALS: readonly { role: Role; status: number; error: string }[] = 
 
 for (const refusal of CARD_REFUSALS) {
   describe(`ballplayer card API as ${refusal.role}`, () => {
-    const scenario = useScenario();
+    const scenario = useScenario(BALLPLAYER_SCENARIO);
 
     test(`server refuses ${refusal.role} every card read and write (${refusal.status}), and the guardian's read and write on the same routes succeed: proves the card guards`, async () => {
       const before = cardWriteRows(scenario(), CHILDREN.avery.participantId);
@@ -289,7 +291,7 @@ for (const refusal of CARD_REFUSALS) {
 }
 
 describe("ballplayer as other roles", () => {
-  const scenario = useScenario();
+  const scenario = useScenario(BALLPLAYER_SCENARIO);
 
   test("the second-team guardian sees only Quinn's card", async () => {
     await asRole(
@@ -339,4 +341,44 @@ describe("ballplayer as other roles", () => {
       "ballplayer",
     );
   });
+});
+
+describe("ballplayer with every team in Snackday", () => {
+  const scenario = useScenario();
+
+  for (const role of ["parent", "head-coach"] as const) {
+    test(`${role} sees no card on the Ballplayer host, and the card API answers the Snackday team as missing (404): proves the organization scope`, async () => {
+      const before = cardWriteRows(scenario(), CHILDREN.avery.participantId);
+      await asRole(
+        scenario(),
+        role,
+        async (session) => {
+          await openApp(session);
+          expect(await bodyText(session.page)).toContain("No player cards yet");
+          await expectHtmlLacks(
+            session.page,
+            Object.values(CHILDREN).map((child) => child.displayName),
+          );
+          const read = await refused(
+            session,
+            "GET",
+            skillCardPath(CHILDREN.avery.participantId),
+            undefined,
+            [404],
+          );
+          expect(read.body).toEqual({ error: "team not found" });
+          const answered = await refused(
+            session,
+            "POST",
+            lessonAnswersPath(FALCONS.teamId),
+            correctAnswer(CHILDREN.avery.participantId),
+            [404],
+          );
+          expect(answered.body).toEqual({ error: "team not found" });
+        },
+        "ballplayer",
+      );
+      expect(cardWriteRows(scenario(), CHILDREN.avery.participantId)).toEqual(before);
+    });
+  }
 });

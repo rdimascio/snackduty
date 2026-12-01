@@ -9,6 +9,7 @@ import { createEventOperations, loadTeamEvents } from "../lib/server/events";
 import { authenticatedAdult } from "../lib/server/identity";
 import { listAccessibleTeams } from "../lib/server/team-reads";
 import { readableActiveTeam } from "../lib/server/teams";
+import { requestOrganizationId } from "../tenant/tenant";
 import { endInstant, localDateOf, timeRangeLabel } from "./format";
 import type { AttendanceStatus, EventKind, Weekday } from "./format";
 import type { AttendanceView } from "./schedule-actions";
@@ -67,7 +68,8 @@ export async function resolveTeamScope(
   const identity = await authenticatedAdult(services.db, services.sessions, c.header("cookie"));
   if (identity === undefined) return { state: "signed-out" };
 
-  const accessible = await listAccessibleTeams(services.db, identity.person.id);
+  const organizationId = await requestOrganizationId(services.db, c);
+  const accessible = await listAccessibleTeams(services.db, identity.person.id, organizationId);
   const teams: TeamOption[] = accessible.map((entry) => ({
     id: entry.team.id,
     name: entry.team.name,
@@ -88,7 +90,7 @@ export async function resolveTeamScope(
   return {
     state: "team",
     services,
-    actor: { accountId: identity.account.id, personId: identity.person.id },
+    actor: { accountId: identity.account.id, personId: identity.person.id, organizationId },
     teams,
     team,
   };
@@ -283,9 +285,10 @@ export interface SeriesView {
 async function teamEvents(scope: TeamScope) {
   const { services, actor, team } = scope;
   const { db } = services;
-  const readable = await readableActiveTeam(db, team.id, actor.personId);
+  const teamScope = { teamId: team.id, organizationId: actor.organizationId };
+  const readable = await readableActiveTeam(db, teamScope, actor.personId);
   if (readable === undefined) return undefined;
-  return loadTeamEvents(db, readable.id, actor.personId);
+  return loadTeamEvents(db, teamScope, actor.personId);
 }
 
 function seriesView(series: Awaited<ReturnType<typeof loadTeamEvents>>[number]["series"]) {

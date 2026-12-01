@@ -38,10 +38,12 @@ afterAll(clearState);
 const ownerActor = {
   accountId: identity.DEV_PERSONAS.default.accountId,
   personId: identity.DEV_PERSONAS.default.personId,
+  organizationId: SNACKDAY_ORGANIZATION_ID,
 };
 const secondActor = {
   accountId: identity.DEV_PERSONAS["second-adult"].accountId,
   personId: identity.DEV_PERSONAS["second-adult"].personId,
+  organizationId: SNACKDAY_ORGANIZATION_ID,
 };
 
 async function fixture() {
@@ -226,7 +228,11 @@ describe("coordination application operations", () => {
   it("validates the exact account/person pair and current account status", async () => {
     const target = await fixture();
     const mismatched = await operations.listSeasonEvents(
-      { accountId: ownerActor.accountId, personId: secondActor.personId },
+      {
+        accountId: ownerActor.accountId,
+        personId: secondActor.personId,
+        organizationId: SNACKDAY_ORGANIZATION_ID,
+      },
       target,
     );
     expect(mismatched).toMatchObject({
