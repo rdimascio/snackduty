@@ -21,7 +21,7 @@ import {
 } from "./authorization";
 import type { SqlGuard } from "./authorization";
 import { generateBearerToken, hashBearerToken } from "./bearer-tokens";
-import { verifiedRecipientEmails } from "./authentication";
+import { verifiedIdentityEmails, verifiedRecipientEmails } from "./authentication";
 import { accounts, authenticatedAdult, people } from "./identity";
 import type { AdultIdentity } from "./identity";
 import type { InvitedRole, InviteDeliverer } from "./invite-delivery";
@@ -1095,8 +1095,9 @@ async function guardianAcceptPlan(
       ),
     )
     .get();
+  const oneActiveLink = [activeGuardianLinksAre(input.guardian.id, input.participantId, 1)];
   if (heldEdge !== undefined && input.replacesGuardianRelationshipId === null) {
-    return NO_GUARDIAN_WRITES;
+    return { writes: [], guards: oneActiveLink };
   }
 
   if (input.replacesGuardianRelationshipId !== null) {
@@ -1118,7 +1119,7 @@ async function guardianAcceptPlan(
           )
           .where(eq(guardianRelationships.id, input.replacesGuardianRelationshipId)),
       ],
-      guards: [],
+      guards: oneActiveLink,
     };
   }
 
@@ -1136,7 +1137,7 @@ async function guardianAcceptPlan(
         updatedAt: input.nowIso,
       }),
     ],
-    guards: [activeGuardianLinksAre(input.guardian.id, input.participantId, 1)],
+    guards: oneActiveLink,
   };
 }
 
@@ -1175,6 +1176,62 @@ function teamStillActive(teamId: string, organizationId: string): SqlGuard {
     sql: "EXISTS (SELECT 1 FROM teams WHERE teams.id = ? AND teams.status = ? AND teams.organization_id = ?)",
     params: [teamId, ACTIVE, organizationId],
   };
+}
+
+/**
+ * The accepting adult's active person and account rows and, for an email
+ * binding, the active verified email row that matched it, pinned as read.
+ * Undefined when any of them is no longer there.
+ */
+async function recipientEvidence(
+  db: Db,
+  binding: RecipientBinding,
+  personId: string,
+): Promise<SqlGuard | undefined> {
+  const person = await db
+    .select()
+    .from(people)
+    .where(and(eq(people.id, personId), eq(people.status, ACTIVE)))
+    .get();
+  const account = await db
+    .select()
+    .from(accounts)
+    .where(and(eq(accounts.personId, personId), eq(accounts.status, ACTIVE)))
+    .get();
+  if (person === undefined || account === undefined) return undefined;
+  const pinned: SqlGuard[] = [
+    {
+      sql: "EXISTS (SELECT 1 FROM people WHERE people.id = ? AND people.status = ?)",
+      params: [person.id, ACTIVE],
+    },
+    {
+      sql: "EXISTS (SELECT 1 FROM accounts WHERE accounts.id = ? AND accounts.person_id = ? AND accounts.status = ?)",
+      params: [account.id, personId, ACTIVE],
+    },
+  ];
+  if (binding.kind === "confirmed_person") return allOf(pinned);
+
+  const emails = await db
+    .select()
+    .from(verifiedIdentityEmails)
+    .where(
+      and(
+        eq(verifiedIdentityEmails.accountId, account.id),
+        eq(verifiedIdentityEmails.status, ACTIVE),
+      ),
+    )
+    .all();
+  const matched = emails.find(
+    (email) => email.normalizedEmail.trim().toLowerCase() === binding.email,
+  );
+  if (matched === undefined) return undefined;
+  return allOf([
+    ...pinned,
+    {
+      sql: "EXISTS (SELECT 1 FROM verified_identity_emails WHERE verified_identity_emails.id = ? AND verified_identity_emails.account_id = ? AND verified_identity_emails.normalized_email = ? AND verified_identity_emails.status = ?)",
+      params: [matched.id, account.id, matched.normalizedEmail, ACTIVE],
+    },
+  ]);
 }
 
 interface AcceptRequest {
@@ -1233,6 +1290,10 @@ async function writeInvitationAccept(request: AcceptRequest) {
   if (!(await recipientMatches(db, row, identity.person.id, request.verifiedEmails))) {
     return null;
   }
+  const binding = rowRecipient(row);
+  const recipientPinned =
+    binding === undefined ? undefined : await recipientEvidence(db, binding, identity.person.id);
+  if (recipientPinned === undefined) return null;
   if (
     row.participantId !== null &&
     row.replacesGuardianRelationshipId !== null &&
@@ -1334,6 +1395,7 @@ async function writeInvitationAccept(request: AcceptRequest) {
           ),
         ),
       abortUnless(invitationHolds(row.id, { status: ACCEPTED, acceptAttemptId: attemptId })),
+      abortUnless(recipientPinned),
       ...membershipWrites,
       ...guardian.writes,
       abortUnless(

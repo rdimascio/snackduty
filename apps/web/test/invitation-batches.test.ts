@@ -12,7 +12,8 @@ process.env.SNACKDAY_DEV_SIGN_IN = "true";
 let interference: ReturnType<typeof batchInterference> | undefined;
 const [
   { default: config, services, devInviteDelivery },
-  { DEV_PERSONAS, ensureDevelopmentPersona },
+  { DEV_PERSONAS, DEV_SESSION_COOKIE, ensureDevelopmentPersona },
+  { INVITATION_SENDS_PER_TEAM_PER_WINDOW },
 ] = await Promise.all([
   import("./support/application").then((module) =>
     module.testApplication(Date.now, {
@@ -23,6 +24,7 @@ const [
     }),
   ),
   import("../app/lib/server/identity"),
+  import("../app/lib/server/invitation-outbox"),
 ]);
 if (interference === undefined) throw new Error("The batch interference wrapper is not installed.");
 const between = interference;
@@ -37,7 +39,7 @@ const REVOKE_BATCH = 'UPDATE "invitations"';
 async function clearState() {
   between.reset();
   await config.db.exec(
-    "DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
+    "DELETE FROM verified_identity_emails; DELETE FROM provider_identity_links; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
   devInviteDelivery.deliveries.splice(0);
 }
@@ -459,5 +461,291 @@ describe("invitation accept batch", () => {
       accepted_by_person_id: null,
     });
     expect(await activeMembershipsOf(fixture, ADULT_ID)).toEqual([]);
+  });
+});
+
+const THIRD_PERSON_ID = "person_batch_third_adult";
+const THIRD_ACCOUNT_ID = "account_batch_third_adult";
+const SHARED_EMAIL = "shared-parent@example.test";
+
+/** A third signed-in adult with an active account, for races between two eligible adults. */
+async function thirdAdult(): Promise<string> {
+  const nowIso = new Date().toISOString();
+  await config.db
+    .prepare(
+      "INSERT INTO people (id, display_name, status, created_at, updated_at) VALUES (?, 'Third Adult', 'active', ?, ?)",
+    )
+    .run([THIRD_PERSON_ID, nowIso, nowIso]);
+  await config.db
+    .prepare(
+      "INSERT INTO accounts (id, person_id, status, created_at, updated_at) VALUES (?, ?, 'active', ?, ?)",
+    )
+    .run([THIRD_ACCOUNT_ID, THIRD_PERSON_ID, nowIso, nowIso]);
+  const session = await services.sessions.create(THIRD_ACCOUNT_ID, 600_000);
+  return `${DEV_SESSION_COOKIE}=${session.token}`;
+}
+
+async function verifyEmail(accountId: string, email: string): Promise<string> {
+  const nowIso = new Date().toISOString();
+  const linkId = `provider_identity_link_${accountId}`;
+  const emailId = `verified_identity_email_${accountId}`;
+  await config.db
+    .prepare(
+      "INSERT INTO provider_identity_links (id, provider, issuer, subject, account_id, created_at, updated_at) VALUES (?, 'apple', 'https://appleid.apple.com', ?, ?, ?, ?)",
+    )
+    .run([linkId, accountId, accountId, nowIso, nowIso]);
+  await config.db
+    .prepare(
+      "INSERT INTO verified_identity_emails (id, link_id, account_id, normalized_email, status, verified_at, updated_at) VALUES (?, ?, ?, ?, 'active', ?, ?)",
+    )
+    .run([emailId, linkId, accountId, email, nowIso, nowIso]);
+  return emailId;
+}
+
+function emailBound(email: string) {
+  return { recipientBinding: { kind: "verified_email", email } };
+}
+
+/** A placeholder guardian on the child: a person with no account. */
+async function placeholderGuardian(fixture: Fixture, participantId: string): Promise<string> {
+  const attached = await app.handle("POST", `/api/participants/${participantId}/guardians`, {
+    headers: { ...sameOrigin, cookie: fixture.ownerCookie },
+    body: { displayName: "Placeholder Parent", relationship: "guardian" },
+  });
+  expect(attached.status).toBe(201);
+  return (json(attached) as { guardian: { guardianId: string } }).guardian.guardianId;
+}
+
+function claimPlaceholder(relationshipId: string) {
+  return async (sql: SqlDatabase) => {
+    const nowIso = new Date().toISOString();
+    await sql
+      .prepare(
+        "INSERT INTO accounts (id, person_id, status, created_at, updated_at) SELECT 'account_placeholder_claimed', guardian_person_id, 'active', ?, ? FROM guardian_relationships WHERE id = ?",
+      )
+      .run([nowIso, nowIso, relationshipId]);
+  };
+}
+
+describe("invitation accept batch, review cases", () => {
+  it("keeps one guardian link when a plain and a replacing invitation for one child are accepted at once", async () => {
+    const fixture = await buildFixture();
+    const participantId = await rosteredChild(fixture);
+    const team = await invited(fixture, { inviteeLabel: "Team first" });
+    expect((await accept(fixture.adultCookie, team.token)).status).toBe(200);
+    const placeholderId = await placeholderGuardian(fixture, participantId);
+    const plain = await invited(fixture, {
+      inviteeLabel: "Plain link",
+      participantId,
+      relationship: "parent",
+    });
+    const replacing = await invited(fixture, {
+      inviteeLabel: "Replacing link",
+      participantId,
+      relationship: "guardian",
+      replacesGuardianRelationshipId: placeholderId,
+    });
+
+    between.beforeNextBatch(ACCEPT_BATCH, async () => {
+      expect((await accept(fixture.adultCookie, plain.token)).status).toBe(200);
+    });
+    const response = await accept(fixture.adultCookie, replacing.token);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(200);
+    expect(await guardianLinksOf(ADULT_ID, participantId)).toHaveLength(1);
+    expect(
+      await rows("SELECT status FROM guardian_relationships WHERE id = ?", [placeholderId]),
+    ).toEqual([{ status: "revoked" }]);
+  });
+
+  it("grants nothing when the matching verified email is deactivated after the accept read", async () => {
+    const fixture = await buildFixture();
+    const emailId = await verifyEmail(DEV_PERSONAS["second-adult"].accountId, SHARED_EMAIL);
+    const invitation = await invited(fixture, {
+      inviteeLabel: "Email bound",
+      ...emailBound(SHARED_EMAIL),
+    });
+
+    between.beforeNextBatch(ACCEPT_BATCH, async (sql) => {
+      await sql
+        .prepare("UPDATE verified_identity_emails SET status = 'retired' WHERE id = ?")
+        .run([emailId]);
+    });
+    const response = await accept(fixture.adultCookie, invitation.token);
+
+    expect(between.firedCount()).toBe(1);
+    expect({ status: response.status, body: json(response) }).toEqual({
+      status: 404,
+      body: INVITATION_NOT_FOUND,
+    });
+    expect(await invitationState(invitation.id)).toMatchObject({ status: "pending" });
+    expect(await activeMembershipsOf(fixture, ADULT_ID)).toEqual([]);
+  });
+
+  it("grants only the adult whose accept claimed an email invitation two eligible adults race for", async () => {
+    const fixture = await buildFixture();
+    const thirdCookie = await thirdAdult();
+    await verifyEmail(DEV_PERSONAS["second-adult"].accountId, SHARED_EMAIL);
+    await verifyEmail(THIRD_ACCOUNT_ID, SHARED_EMAIL);
+    const invitation = await invited(fixture, {
+      inviteeLabel: "Shared address",
+      ...emailBound(SHARED_EMAIL),
+    });
+    let winner: Awaited<ReturnType<typeof accept>> | undefined;
+
+    between.beforeNextBatch(ACCEPT_BATCH, async () => {
+      winner = await accept(thirdCookie, invitation.token);
+    });
+    const loser = await accept(fixture.adultCookie, invitation.token);
+
+    expect(between.firedCount()).toBe(1);
+    expect(winner?.status).toBe(200);
+    expect({ status: loser.status, body: json(loser) }).toEqual({
+      status: 404,
+      body: INVITATION_NOT_FOUND,
+    });
+    expect(await invitationState(invitation.id)).toMatchObject({
+      status: "accepted",
+      accepted_by_person_id: THIRD_PERSON_ID,
+    });
+    expect(await activeMembershipsOf(fixture, THIRD_PERSON_ID)).toEqual([{ role: "adult" }]);
+    expect(await activeMembershipsOf(fixture, ADULT_ID)).toEqual([]);
+  });
+
+  it("grants nothing when the team is archived after the accept read", async () => {
+    const fixture = await buildFixture();
+    const invitation = await invited(fixture, { inviteeLabel: "Archived team" });
+
+    between.beforeNextBatch(ACCEPT_BATCH, async (sql) => {
+      await sql.prepare("UPDATE teams SET status = 'archived' WHERE id = ?").run([fixture.teamId]);
+    });
+    const response = await accept(fixture.adultCookie, invitation.token);
+
+    expect(between.firedCount()).toBe(1);
+    expect({ status: response.status, body: json(response) }).toEqual({
+      status: 404,
+      body: INVITATION_NOT_FOUND,
+    });
+    expect(await invitationState(invitation.id)).toMatchObject({ status: "pending" });
+    expect(await activeMembershipsOf(fixture, ADULT_ID)).toEqual([]);
+  });
+
+  it("grants nothing when the placeholder gets an account after the accept read", async () => {
+    const fixture = await buildFixture();
+    const participantId = await rosteredChild(fixture);
+    const placeholderId = await placeholderGuardian(fixture, participantId);
+    const invitation = await invited(fixture, {
+      inviteeLabel: "Replace on accept",
+      participantId,
+      relationship: "guardian",
+      replacesGuardianRelationshipId: placeholderId,
+    });
+
+    between.beforeNextBatch(ACCEPT_BATCH, claimPlaceholder(placeholderId));
+    const response = await accept(fixture.adultCookie, invitation.token);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(404);
+    expect(await guardianLinksOf(ADULT_ID, participantId)).toEqual([]);
+    expect(await activeMembershipsOf(fixture, ADULT_ID)).toEqual([]);
+  });
+});
+
+describe("invitation create batch, review cases", () => {
+  it("writes nothing when the child leaves the roster before the batch", async () => {
+    const fixture = await buildFixture();
+    const participantId = await rosteredChild(fixture);
+
+    between.beforeNextBatch(DELIVERY_BATCH, async (sql) => {
+      await sql
+        .prepare("UPDATE memberships SET status = 'inactive' WHERE member_participant_id = ?")
+        .run([participantId]);
+    });
+    const response = await invite(fixture, fixture.ownerCookie, {
+      inviteeLabel: "Unrostered",
+      participantId,
+      relationship: "parent",
+    });
+
+    expect(between.firedCount()).toBe(1);
+    expect({ status: response.status, body: json(response) }).toEqual({
+      status: 404,
+      body: { error: "participant not found" },
+    });
+    expect(await invitationsLabelled("Unrostered")).toEqual([]);
+    expect(devInviteDelivery.deliveries).toHaveLength(0);
+  });
+
+  it("writes nothing when the recipient is deactivated before the batch", async () => {
+    const fixture = await buildFixture();
+
+    between.beforeNextBatch(DELIVERY_BATCH, async (sql) => {
+      await sql.prepare("UPDATE people SET status = 'inactive' WHERE id = ?").run([ADULT_ID]);
+    });
+    const response = await invite(fixture, fixture.ownerCookie, { inviteeLabel: "Gone" });
+
+    expect(between.firedCount()).toBe(1);
+    expect({ status: response.status, body: json(response) }).toEqual({
+      status: 422,
+      body: { error: "invitation recipient is not eligible" },
+    });
+    expect(await invitationsLabelled("Gone")).toEqual([]);
+    expect(devInviteDelivery.deliveries).toHaveLength(0);
+  });
+
+  it("writes nothing when the placeholder gets an account before the batch", async () => {
+    const fixture = await buildFixture();
+    const participantId = await rosteredChild(fixture);
+    const placeholderId = await placeholderGuardian(fixture, participantId);
+
+    between.beforeNextBatch(DELIVERY_BATCH, claimPlaceholder(placeholderId));
+    const response = await invite(fixture, fixture.ownerCookie, {
+      inviteeLabel: "Claimed placeholder",
+      participantId,
+      relationship: "guardian",
+      replacesGuardianRelationshipId: placeholderId,
+    });
+
+    expect(between.firedCount()).toBe(1);
+    expect({ status: response.status, body: json(response) }).toEqual({
+      status: 422,
+      body: { error: "invitation recipient is not eligible" },
+    });
+    expect(await invitationsLabelled("Claimed placeholder")).toEqual([]);
+    expect(devInviteDelivery.deliveries).toHaveLength(0);
+  });
+
+  it("writes nothing when another send fills the team budget before the batch", async () => {
+    const fixture = await buildFixture();
+    const first = await invited(fixture, { inviteeLabel: "Budget seed" });
+    const sent = devInviteDelivery.deliveries.length;
+
+    between.beforeNextBatch(DELIVERY_BATCH, async (sql) => {
+      const nowIso = new Date().toISOString();
+      for (let send = 1; send < INVITATION_SENDS_PER_TEAM_PER_WINDOW; send += 1) {
+        await sql
+          .prepare(
+            "INSERT INTO invitation_delivery_outbox (id, invitation_id, delivery_key, token_hash, encrypted_payload, status, created_at, updated_at, queued_by_person_id) VALUES (?, ?, ?, 'filler', 'filler', 'cancelled', ?, ?, ?)",
+          )
+          .run([
+            `invitation_delivery_filler_${send}`,
+            first.id,
+            `filler:${send}`,
+            nowIso,
+            nowIso,
+            DEV_PERSONAS.default.personId,
+          ]);
+      }
+    });
+    const response = await invite(fixture, fixture.ownerCookie, { inviteeLabel: "Over budget" });
+
+    expect(between.firedCount()).toBe(1);
+    expect({ status: response.status, body: json(response) }).toEqual({
+      status: 429,
+      body: { error: "invitation limit reached" },
+    });
+    expect(await invitationsLabelled("Over budget")).toEqual([]);
+    expect(devInviteDelivery.deliveries).toHaveLength(sent);
   });
 });
