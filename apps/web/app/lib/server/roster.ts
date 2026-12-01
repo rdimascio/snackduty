@@ -6,12 +6,15 @@ import type { Context, Lesto } from "@lesto/web";
 import { guardianRelationshipSchema, participantSchema, personSchema } from "@snackday/domain";
 import { z } from "zod";
 
-import { proofGuard, rowUnchanged, runGuardedBatch } from "./authorization";
+import { abortUnless, proofGuard, rowUnchanged, runGuardedBatch } from "./authorization";
 import type { EvidenceProof, SqlGuard } from "./authorization";
+import { D1_MAX_BOUND_PARAMETERS } from "./chunked-insert";
+import { readInChunks } from "./chunked-read";
 import { guardedOrChanged, retryGuardedWrite } from "./guarded-retry";
 import { authenticatedAdult, people } from "./identity";
-import { childIdentityKey, sameDisplayName, storedChildIdentityKey } from "./people-identity";
+import { sameDisplayName, storedChildIdentityKey } from "./people-identity";
 import { guardianNameKey, isRosterNameKeyConflict } from "./roster-name-keys";
+import { isForeignKeyViolation } from "./unique-violation";
 import { requestTeamScope, seasons, teamAccess, teams } from "./teams";
 import type { TeamScope } from "./teams";
 import { requestOrganizationId } from "../../tenant/tenant";
@@ -333,47 +336,9 @@ export async function manageableSeason(
 }
 
 /**
- * Every child already on one season's roster, keyed by the shared child-identity
- * rule (people-identity.ts). The roster import's duplicate-in-roster verdict is
- * a lookup in this set — and because the commit rebuilds it inside its own
- * transaction, replaying a commit finds every child it created last time.
- */
-export async function seasonChildIdentityKeys(
-  tx: Db,
-  teamId: string,
-  seasonId: string,
-): Promise<Set<string>> {
-  const participantRows = await activeSeasonParticipantRows(tx, teamId, seasonId);
-  if (participantRows.length === 0) return new Set();
-
-  const personRows = await tx
-    .select()
-    .from(people)
-    .where(
-      inList(
-        people.id,
-        participantRows.map((participant) => participant.personId),
-      ),
-    )
-    .all();
-  const peopleById = new Map(personRows.map((person) => [person.id, person] as const));
-
-  const keys = new Set<string>();
-  for (const participant of participantRows) {
-    const person = peopleById.get(participant.personId);
-    if (person === undefined) continue;
-    keys.add(
-      childIdentityKey({ displayName: person.displayName, birthDate: participant.birthDate }),
-    );
-  }
-
-  return keys;
-}
-
-/**
  * The ACTIVE participants rostered on one team's season. The roster read
- * projection (team-reads.ts) and the import's duplicate check both start here,
- * so "who is on this roster" has one answer.
+ * projection (team-reads.ts) starts here, so "who is on this roster" has one
+ * answer. The import's duplicate check reads `activeSeasonChildKeys` instead.
  */
 export async function activeSeasonParticipantRows(tx: Db, teamId: string, seasonId: string) {
   const membershipRows = await tx
@@ -391,13 +356,14 @@ export async function activeSeasonParticipantRows(tx: Db, teamId: string, season
   const memberParticipantIds = membershipRows
     .map((membership) => membership.memberParticipantId)
     .filter((participantId): participantId is string => participantId !== null);
-  if (memberParticipantIds.length === 0) return [];
 
-  return tx
-    .select()
-    .from(participants)
-    .where(and(inList(participants.id, memberParticipantIds), eq(participants.status, "active")))
-    .all();
+  return readInChunks(memberParticipantIds, (chunk) =>
+    tx
+      .select()
+      .from(participants)
+      .where(and(inList(participants.id, chunk), eq(participants.status, ACTIVE)))
+      .all(),
+  );
 }
 
 async function addParticipant(
@@ -442,7 +408,7 @@ async function addParticipant(
           ]),
         (error) => {
           lostKeyRace = isRosterNameKeyConflict(error);
-          return lostKeyRace;
+          return lostKeyRace || rosterRowVanished(error);
         },
       );
       return changed ?? projectParticipant(child.participant, child.person);
@@ -457,29 +423,6 @@ async function addParticipant(
   if (result.value === "duplicate") return c.json(participantAlreadyRostered, 409);
 
   return c.json({ participant: result.value }, 201);
-}
-
-/**
- * The ACTIVE guardian edge on `participantId` whose guardian is, by the shared
- * person-identity rule, the same person as `input` — or undefined.
- *
- * Every attach call mints a fresh guardian Person (people carry no ownership
- * column, so an arbitrary `guardianPersonId` reference could not be authorized
- * owner-scoped), which is exactly why identity here is a NAME question and not
- * an id question. The duplicate_active_guardian invariant is this lookup coming
- * back defined; manual attach and roster import call it. Invitation acceptance
- * does not: an account-bound link may share a name with a placeholder.
- */
-export async function findActiveGuardianByIdentity(
-  tx: Db,
-  participantId: string,
-  input: { displayName: string; relationship: string },
-) {
-  return guardianNamedIn(
-    tx,
-    await activeGuardianLinks(tx, participantId, input.relationship),
-    input.displayName,
-  );
 }
 
 /** Every ACTIVE guardian link of one relationship on one child, account-bound ones included. */
@@ -497,24 +440,26 @@ function activeGuardianLinks(tx: Db, participantId: string, relationship: string
     .all();
 }
 
-/** The link in `activeEdges` whose guardian has `displayName` by the shared rule, or undefined. */
+/**
+ * The link in `activeEdges` whose guardian is, by the shared person-identity
+ * rule, the person named `displayName` — or undefined.
+ *
+ * Every attach call mints a fresh guardian Person (people carry no ownership
+ * column, so an arbitrary `guardianPersonId` reference could not be authorized
+ * owner-scoped), which is exactly why identity here is a NAME question and not
+ * an id question. The manual attach path's duplicate_active_guardian invariant
+ * is this lookup coming back defined. Invitation acceptance does not call it:
+ * an account-bound link may share a name with a placeholder.
+ */
 async function guardianNamedIn(
   tx: Db,
   activeEdges: readonly InferRow<typeof guardianRelationships>[],
   displayName: string,
 ) {
-  if (activeEdges.length === 0) return undefined;
-
-  const guardians = await tx
-    .select()
-    .from(people)
-    .where(
-      inList(
-        people.id,
-        activeEdges.map((edge) => edge.guardianPersonId),
-      ),
-    )
-    .all();
+  const guardians = await readInChunks(
+    activeEdges.map((edge) => edge.guardianPersonId),
+    (chunk) => tx.select().from(people).where(inList(people.id, chunk)).all(),
+  );
   const matched = new Set(
     guardians
       .filter((guardian) => sameDisplayName(guardian.displayName, displayName))
@@ -522,14 +467,6 @@ async function guardianNamedIn(
   );
 
   return activeEdges.find((edge) => matched.has(edge.guardianPersonId));
-}
-
-export async function hasDuplicateActiveGuardian(
-  tx: Db,
-  participantId: string,
-  input: { displayName: string; relationship: string },
-): Promise<boolean> {
-  return (await findActiveGuardianByIdentity(tx, participantId, input)) !== undefined;
 }
 
 async function attachGuardian(
@@ -595,17 +532,18 @@ async function attachGuardian(
           member_participant_id: membership.memberParticipantId,
           status: membership.status,
         }),
-        activeGuardianLinksAre(participant.id, input.relationship, links.length + 1),
+        activeLinksOfRelationshipAre(participant.id, input.relationship, links.length + 1),
       ];
       const changed = await guardedOrChanged(
         () =>
           runGuardedBatch(db, proofGuard(access.proof, rosterProof), [
             db.insert(people).values(guardian.person),
             db.insert(guardianRelationships).values(guardian.edge),
+            ...linksUnchanged(links),
           ]),
         (error) => {
           lostKeyRace = isRosterNameKeyConflict(error);
-          return lostKeyRace;
+          return lostKeyRace || rosterRowVanished(error);
         },
       );
       return changed ?? projectGuardian(guardian.edge, guardian.person);
@@ -627,11 +565,51 @@ async function attachGuardian(
  * read them plus the one it writes: a link that lands between the read and the
  * batch, account-bound or not, fails the batch so the next read sees it.
  */
-function activeGuardianLinksAre(participantId: string, relationship: string, count: number) {
+function activeLinksOfRelationshipAre(
+  participantId: string,
+  relationship: string,
+  count: number,
+): SqlGuard {
   return {
     sql: "(SELECT COUNT(*) FROM guardian_relationships WHERE guardian_relationships.participant_id = ? AND guardian_relationships.relationship = ? AND guardian_relationships.status = ?) = ?",
     params: [participantId, relationship, ACTIVE, count],
-  } satisfies SqlGuard;
+  };
+}
+
+const PARAMETERS_PER_LINK_PIN = 3;
+const LINK_PINS_PER_STATEMENT = Math.floor(D1_MAX_BOUND_PARAMETERS / PARAMETERS_PER_LINK_PIN);
+
+/**
+ * One guard statement per chunk of `links`, each holding while every link still
+ * names the guardian the attach read. A link moved to another person in place
+ * (an invitation accept replacing a placeholder) keeps the count, so the count
+ * alone cannot see it.
+ */
+function linksUnchanged(links: readonly InferRow<typeof guardianRelationships>[]) {
+  const pins = links.map((link) =>
+    rowUnchanged("guardian_relationships", {
+      id: link.id,
+      guardian_person_id: link.guardianPersonId,
+      status: link.status,
+    }),
+  );
+  const statements = [];
+  for (let start = 0; start < pins.length; start += LINK_PINS_PER_STATEMENT) {
+    statements.push(abortUnless(proofGuard(pins.slice(start, start + LINK_PINS_PER_STATEMENT))));
+  }
+  return statements;
+}
+
+/** The tables a roster write inserts into; a foreign key on one fails when a row it names is gone. */
+const ROSTER_WRITE_TABLES = ["people", "participants", "memberships", "guardian_relationships"];
+
+/**
+ * Whether `error` is a roster insert naming a row that was deleted after the
+ * read, such as a child erased mid-request. The next read no longer finds it
+ * and gives the old answer.
+ */
+export function rosterRowVanished(error: unknown): boolean {
+  return isForeignKeyViolation(error, ROSTER_WRITE_TABLES);
 }
 
 export function registerRosterRoutes(

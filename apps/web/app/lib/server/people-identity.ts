@@ -7,8 +7,8 @@
  *   1. Roster import, deciding whether a CSV row names a child who is already
  *      on this season's roster (or appears twice in the same file). The
  *      single-child add uses the same key and answers 409 on a match.
- *   2. Manual guardian attachment, enforcing the duplicate-active-guardian
- *      invariant (`hasDuplicateActiveGuardian` in roster.ts).
+ *   2. Manual guardian attachment (`attachGuardian` in roster.ts), enforcing
+ *      the duplicate-active-guardian invariant through `guardianNamedIn`.
  *
  * STORED KEYS: a SHA-256 digest of each key is also stored, so the database
  * enforces both invariants with a partial UNIQUE index (roster-name-keys.ts):

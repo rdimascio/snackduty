@@ -46,7 +46,7 @@ import { isBlankRecord, parseCsv } from "./csv";
 import type { CsvRecord } from "./csv";
 import { guardedOrChanged, retryGuardedWrite } from "./guarded-retry";
 import { authenticatedAdult, people } from "./identity";
-import { childIdentityKey, guardianIdentityKey, storedChildIdentityKey } from "./people-identity";
+import { guardianIdentityKey, storedChildIdentityKey } from "./people-identity";
 import {
   activeSeasonChildKeys,
   addParticipantInputSchema,
@@ -60,7 +60,7 @@ import {
   projectGuardian,
   projectParticipant,
   rosteredChildRows,
-  seasonChildIdentityKeys,
+  rosterRowVanished,
 } from "./roster";
 import { isDeadlock, isRosterNameKeyConflict } from "./roster-name-keys";
 import { requestTeamScope } from "./teams";
@@ -379,10 +379,14 @@ type PreviewResult =
 
 /**
  * The whole read-only half: text in, verdicts out, no database access except the
- * set of children already on the roster (which the caller supplies, having
- * already authorized the team and season).
+ * stored child keys already on the roster (`activeSeasonChildKeys`, which the
+ * caller supplies, having already authorized the team and season). The commit
+ * judges each row by the same stored key.
  */
-export function previewImport(csv: string, existingKeys: ReadonlySet<string>): PreviewResult {
+export async function previewImport(
+  csv: string,
+  existingKeys: ReadonlySet<string>,
+): Promise<PreviewResult> {
   const parsed = parseCsv(csv);
   if (!parsed.ok) {
     return {
@@ -422,12 +426,15 @@ export function previewImport(csv: string, existingKeys: ReadonlySet<string>): P
     };
   }
 
+  const readRows = dataRecords.map((record) => readRow(record, mapped.mapping));
+  const keys = await Promise.all(
+    readRows.map((read) => (read.row === undefined ? undefined : storedChildIdentityKey(read.row))),
+  );
   const firstLineByKey = new Map<string, number>();
-  const rows = dataRecords.map((record): PreviewRow => {
-    const read = readRow(record, mapped.mapping);
-    if (read.row === undefined) return read;
+  const rows = readRows.map((read, index): PreviewRow => {
+    const key = keys[index];
+    if (key === undefined) return read;
 
-    const key = childIdentityKey(read.row);
     const firstLine = firstLineByKey.get(key);
     if (firstLine !== undefined) {
       return { ...read, verdict: "duplicate_in_file", duplicateOfLine: firstLine };
@@ -475,8 +482,8 @@ async function previewRosterImport(
   );
   if (target === undefined) return c.json(teamNotFound, 404);
 
-  const existingKeys = await seasonChildIdentityKeys(db, target.team.id, target.season.id);
-  const result = previewImport(input.csv, existingKeys);
+  const existingKeys = await activeSeasonChildKeys(db, target.season.id);
+  const result = await previewImport(input.csv, existingKeys);
 
   return result.ok ? c.json(result.preview) : c.json(result.rejection, 422);
 }
@@ -635,7 +642,7 @@ async function commitRosterImport(
         () => runGuardedBatch(db, proofGuard(...target.proofs), importInserts(plan)),
         (error) => {
           lostRace = lostImportRace(error);
-          return lostRace;
+          return lostRace || rosterRowVanished(error);
         },
       );
       return changed ?? plan.results;

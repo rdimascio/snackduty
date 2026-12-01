@@ -19,7 +19,7 @@ import {
   isRosterNameKeyConflict,
   ROSTER_NAME_KEY_CONFLICT,
   RosterNameKeyConflictError,
-  withRosterNameKeyBackstop,
+  isDeadlock,
 } from "../app/lib/server/roster-name-keys";
 
 const handles: (() => void)[] = [];
@@ -522,40 +522,13 @@ describe("roster writes keep the stored keys", () => {
   });
 });
 
-describe("the import backstop", () => {
+describe("the import's deadlock check", () => {
   const deadlock = Object.assign(new Error("deadlock detected"), { code: "40P01" });
 
-  it("runs an import again after a Postgres deadlock abort", async () => {
-    let attempts = 0;
-    const outcome = await withRosterNameKeyBackstop(
-      () => {
-        attempts += 1;
-        return attempts === 1 ? Promise.reject(deadlock) : Promise.resolve("committed");
-      },
-      { retries: 1, conflict: "conflict", deadlocks: true },
-    );
-
-    expect(outcome).toBe("committed");
-    expect(attempts).toBe(2);
-  });
-
-  it("answers the conflict value when the deadlock repeats", async () => {
-    await expect(
-      withRosterNameKeyBackstop(() => Promise.reject(new Error("wrapped", { cause: deadlock })), {
-        retries: 1,
-        conflict: "conflict",
-        deadlocks: true,
-      }),
-    ).resolves.toBe("conflict");
-  });
-
-  it("rethrows a deadlock where the caller did not ask for it", async () => {
-    await expect(
-      withRosterNameKeyBackstop(() => Promise.reject(deadlock), {
-        retries: 0,
-        conflict: "duplicate",
-      }),
-    ).rejects.toBe(deadlock);
+  it("finds a Postgres deadlock abort at any depth of the error chain", () => {
+    expect(isDeadlock(deadlock)).toBe(true);
+    expect(isDeadlock(new Error("wrapped", { cause: deadlock }))).toBe(true);
+    expect(isDeadlock(new Error("UNIQUE constraint failed"))).toBe(false);
   });
 });
 
@@ -602,12 +575,18 @@ describe("a write the JS check misses still meets the index", () => {
     ).toHaveLength(1);
   });
 
-  it("gives an import the duplicate_in_roster verdict for a child whose participant row is hidden", async () => {
+  it("gives a preview and an import the duplicate_in_roster verdict for a child whose participant row is hidden", async () => {
     const context = await rosterApp();
     const participantId = await addRiley(context);
     await context.sql
       .prepare("UPDATE participants SET status = 'hidden_from_check' WHERE id = ?")
       .run([participantId]);
+
+    const preview = await context.post(`${context.seasonPath}/roster/import/preview`, {
+      csv: `child_name,birth_date\n${riley.displayName},${riley.birthDate}\n`,
+    });
+    expect(preview.status).toBe(200);
+    expect(body(preview)).toMatchObject({ summary: { valid: 0, duplicateInRoster: 1 } });
 
     const imported = await context.post(`${context.seasonPath}/roster/import`, {
       rows: [{ ...riley, guardians: [] }],

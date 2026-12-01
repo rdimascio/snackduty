@@ -3,6 +3,7 @@ import { createApp } from "@lesto/kernel";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
 import { batchInterference } from "./support/batch-interference";
+import { D1_BOUND_PARAMETER_LIMIT, d1ParameterLimit } from "./support/d1-parameter-limit";
 
 process.env.LESTO_DB = ":memory:";
 process.env.SNACKDAY_DEV_SIGN_IN = "true";
@@ -26,19 +27,26 @@ function recordingBatches(sql: SqlDatabase): SqlDatabase {
 }
 
 let interference: ReturnType<typeof batchInterference> | undefined;
-const [{ default: config, services }, { DEV_PERSONAS, ensureDevelopmentPersona }, importLimits] =
-  await Promise.all([
-    import("./support/application").then((module) =>
-      module.testApplication(() => NOW, {
-        wrapSql: (sql) => {
-          interference = batchInterference(recordingBatches(sql));
-          return interference.sql;
-        },
-      }),
-    ),
-    import("../app/lib/server/identity"),
-    import("../app/lib/server/roster-import"),
-  ]);
+const [
+  { default: config, services },
+  { DEV_PERSONAS, ensureDevelopmentPersona },
+  importLimits,
+  { eraseParticipant },
+  { storedGuardianNameKey },
+] = await Promise.all([
+  import("./support/application").then((module) =>
+    module.testApplication(() => NOW, {
+      wrapSql: (sql) => {
+        interference = batchInterference(recordingBatches(d1ParameterLimit(sql)));
+        return interference.sql;
+      },
+    }),
+  ),
+  import("../app/lib/server/identity"),
+  import("../app/lib/server/roster-import"),
+  import("../app/lib/server/erasure"),
+  import("../app/lib/server/people-identity"),
+]);
 if (interference === undefined) throw new Error("The batch interference wrapper is not installed.");
 const between = interference;
 
@@ -47,7 +55,6 @@ const app = await createApp(config);
 const ADULT_ID = DEV_PERSONAS["second-adult"].personId;
 const ORGANIZATION_ID = "org_snackday";
 const GUARDED_BATCH = "batch_guard";
-const D1_MAX_BOUND_PARAMETERS = 100;
 /**
  * 200 children and 800 guardians: 50 people inserts (20 rows each), 13
  * participant inserts (16), 20 membership inserts (10), 73 guardian link
@@ -272,7 +279,7 @@ describe("attach guardian on one guarded batch", () => {
     expect(await count("guardian_relationships", "participant_id = ?", [participantId])).toBe(1);
   });
 
-  it("answers 409 when an account-bound link of the same name lands before the batch", async () => {
+  it("answers 409 when a new account-bound link of the same name lands before the batch (link count)", async () => {
     const fixture = await buildFixture();
     const participantId = await addChild(fixture);
     const stamp = new Date(NOW).toISOString();
@@ -295,6 +302,88 @@ describe("attach guardian on one guarded batch", () => {
     expect(response.status).toBe(409);
     expect(json(response)).toEqual({ error: "guardian already attached" });
     expect(await count("guardian_relationships", "participant_id = ?", [participantId])).toBe(1);
+  });
+
+  it("answers 409 when an invitation replaces a placeholder link in place before the batch (link identity)", async () => {
+    const fixture = await buildFixture();
+    const participantId = await addChild(fixture);
+    const placeholder = await post(
+      `/api/participants/${participantId}/guardians`,
+      fixture.ownerCookie,
+      {
+        displayName: "Placeholder Parent",
+        relationship: guardian.relationship,
+      },
+    );
+    expect(placeholder.status).toBe(201);
+    const placeholderId = (json(placeholder) as { guardian: { guardianId: string } }).guardian
+      .guardianId;
+    const stamp = new Date(NOW).toISOString();
+
+    between.beforeNextBatch(GUARDED_BATCH, async (sql) => {
+      await sql
+        .prepare(
+          "INSERT INTO people (id, display_name, status, created_at, updated_at) VALUES ('person_bound_guardian', ?, 'active', ?, ?)",
+        )
+        .run([guardian.displayName, stamp, stamp]);
+      await sql
+        .prepare(
+          "UPDATE guardian_relationships SET guardian_person_id = 'person_bound_guardian', guardian_name_key = NULL WHERE id = ?",
+        )
+        .run([placeholderId]);
+    });
+    const response = await attach(fixture.ownerCookie, participantId);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(409);
+    expect(json(response)).toEqual({ error: "guardian already attached" });
+    expect(
+      await count("guardian_relationships", "participant_id = ? AND status = 'active'", [
+        participantId,
+      ]),
+    ).toBe(1);
+  });
+
+  it("answers 409 when a link's stored key takes the new guardian's key before the batch (unique index)", async () => {
+    const fixture = await buildFixture();
+    const participantId = await addChild(fixture);
+    const other = await post(`/api/participants/${participantId}/guardians`, fixture.ownerCookie, {
+      displayName: "Other Parent",
+      relationship: guardian.relationship,
+    });
+    expect(other.status).toBe(201);
+    const otherId = (json(other) as { guardian: { guardianId: string } }).guardian.guardianId;
+    const staleKey = await storedGuardianNameKey(guardian.displayName);
+
+    between.beforeNextBatch(
+      GUARDED_BATCH,
+      run("UPDATE guardian_relationships SET guardian_name_key = ? WHERE id = ?", [
+        staleKey,
+        otherId,
+      ]),
+    );
+    const response = await attach(fixture.ownerCookie, participantId);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(409);
+    expect(json(response)).toEqual({ error: "guardian already attached" });
+    expect(await count("guardian_relationships", "participant_id = ?", [participantId])).toBe(1);
+  });
+
+  it("answers the old 404 when the child is erased before the batch", async () => {
+    const fixture = await buildFixture();
+    const participantId = await addChild(fixture);
+
+    between.beforeNextBatch(GUARDED_BATCH, async () => {
+      await eraseParticipant(services.db, participantId);
+    });
+    const response = await attach(fixture.ownerCookie, participantId);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(404);
+    expect(json(response)).toEqual({ error: "participant not found" });
+    expect(await count("guardian_relationships")).toBe(0);
+    expect(await count("participants")).toBe(0);
   });
 });
 
@@ -411,11 +500,38 @@ describe("roster import on one guarded batch", () => {
       statements.some((statement) => statement.sql.includes(GUARDED_BATCH)),
     );
     const parameters = (importBatch ?? []).map((statement) => statement.params.length);
-    expect(Math.max(...parameters)).toBeLessThanOrEqual(D1_MAX_BOUND_PARAMETERS);
+    expect(Math.max(...parameters)).toBeLessThanOrEqual(D1_BOUND_PARAMETER_LIMIT);
     expect(parameters).toHaveLength(MAX_IMPORT_STATEMENTS);
     expect(await rosteredChildren()).toBe(rows.length);
     expect(await count("guardian_relationships")).toBe(
       rows.length * importLimits.MAX_GUARDIANS_PER_ROW,
     );
+  });
+
+  it("reads the roster and previews again within D1's bound parameter limit after a maximum-size import", async () => {
+    const fixture = await buildFixture();
+    const rows = manyRows(importLimits.MAX_IMPORT_ROWS, importLimits.MAX_GUARDIANS_PER_ROW);
+    expect((await importRows(fixture, rows)).status).toBe(201);
+
+    const roster = await app.handle("GET", `${fixture.seasonPath}/roster`, {
+      headers: { ...sameOrigin, cookie: fixture.ownerCookie },
+    });
+    expect(roster.status).toBe(200);
+    const entries = (json(roster) as { roster: { guardians: unknown[] }[] }).roster;
+    expect(entries).toHaveLength(rows.length);
+    expect(entries.flatMap((entry) => entry.guardians)).toHaveLength(
+      rows.length * importLimits.MAX_GUARDIANS_PER_ROW,
+    );
+
+    const csv = `child_name,guardian1_name\n${rows
+      .map((row) => `${row.displayName},Preview Guardian`)
+      .join("\n")}\n`;
+    const preview = await post(`${fixture.seasonPath}/roster/import/preview`, fixture.ownerCookie, {
+      csv,
+    });
+    expect(preview.status).toBe(200);
+    expect(json(preview)).toMatchObject({
+      summary: { rows: rows.length, valid: 0, duplicateInRoster: rows.length },
+    });
   });
 });
