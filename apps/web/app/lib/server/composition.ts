@@ -42,6 +42,7 @@ import { createEventCreationReceipts } from "./event-creation-receipts";
 import { devInviteDeliverer } from "./invite-delivery";
 import type { InviteDeliverer } from "./invite-delivery";
 import {
+  addInvitationAcceptMarkers,
   createInvitations,
   createInvitationRecipientBinding,
   registerInvitationRoutes,
@@ -186,6 +187,7 @@ export const applicationMigrations = [
   createOrganizations,
   addSignInClaimMarkers,
   addCalendarFeedOneActiveIndex,
+  addInvitationAcceptMarkers,
 ];
 /** Pure composition: callers own service lifecycle and provider selection. */
 function registerLessonSurface(app: Lesto, options: ApplicationOptions): Lesto {

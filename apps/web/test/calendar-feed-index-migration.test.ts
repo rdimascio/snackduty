@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { addCalendarFeedOneActiveIndex } from "../app/lib/server/calendar-feeds";
 import { applicationMigrations } from "../app/lib/server/composition";
+import { addInvitationAcceptMarkers } from "../app/lib/server/invitations";
 import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 
 const handles: (() => void)[] = [];
@@ -77,6 +78,7 @@ describe("the one-active-feed index migration", () => {
     const migrator = new Migrator(sql, applicationMigrations, { dialect: "sqlite" });
     await migrator.migrate();
 
+    expect(await migrator.rollback()).toBe(addInvitationAcceptMarkers.version);
     expect(await migrator.rollback()).toBe(addCalendarFeedOneActiveIndex.version);
     await insertFeed(sql, "feed_a", "active", OLDER);
     await insertFeed(sql, "feed_b", "active", NEWER);

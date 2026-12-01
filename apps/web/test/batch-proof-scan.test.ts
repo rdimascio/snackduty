@@ -22,10 +22,6 @@ const UNGUARDED_BATCH_ALLOWLIST: BatchAllowlist = {
   "lib/server/authentication.ts#challenge": "Apple challenge before sign-in; no actor",
   "lib/server/identity.ts#ensurePersonaRows":
     "no actor: dev sign-in; primary keys refuse a racing insert",
-  "lib/server/invitations.ts#createInvitation":
-    "still inside transaction(); remove when the invitations slice lands",
-  "lib/server/invitations.ts#resendInvitation":
-    "still inside transaction(); remove when the invitations slice lands",
 };
 
 /**
@@ -36,7 +32,7 @@ const REMAINING_TRANSACTIONS: Readonly<Record<string, number>> = {
   "dev/seed-database.ts": 1,
   "lib/server/erasure.ts": 2,
   "lib/server/invitation-outbox.ts": 1,
-  "lib/server/invitations.ts": 4,
+  "lib/server/invitations.ts": 0,
   "lib/server/roster-import.ts": 1,
   "lib/server/roster.ts": 2,
 };

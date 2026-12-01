@@ -12,6 +12,7 @@ import { SEED_TEAMS } from "../app/dev/seed-personas";
 import { addCalendarFeedOneActiveIndex } from "../app/lib/server/calendar-feeds";
 import { applicationMigrations } from "../app/lib/server/composition";
 import { addSignInClaimMarkers } from "../app/lib/server/email-sign-in";
+import { addInvitationAcceptMarkers } from "../app/lib/server/invitations";
 import {
   BALLPLAYER_ORGANIZATION_ID,
   COACH_ORGANIZATION_ID,
@@ -274,6 +275,7 @@ describe("the organizations migration", () => {
     await migrateAll(sql);
 
     const migrator = new Migrator(sql, applicationMigrations, { dialect: "sqlite" });
+    expect(await migrator.rollback()).toBe(addInvitationAcceptMarkers.version);
     expect(await migrator.rollback()).toBe(addCalendarFeedOneActiveIndex.version);
     expect(await migrator.rollback()).toBe(addSignInClaimMarkers.version);
     expect(await migrator.rollback()).toBe(createOrganizations.version);
