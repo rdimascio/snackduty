@@ -31,7 +31,7 @@ import {
   subscribePlayerCardUpdates,
 } from "../app/skills/player-card-updates";
 import type { PlayerCardUpdate } from "../app/skills/player-card-updates";
-import { appendCheckPassed, PLAYER_CARD_RULESET, playerIdFor } from "../app/skills/skill-events";
+import { checkPassedInsert, PLAYER_CARD_RULESET, playerIdFor } from "../app/skills/skill-events";
 import { registerRuntimePages } from "../runtime/web-surface";
 
 process.env.LESTO_DB = ":memory:";
@@ -453,18 +453,17 @@ describe("skill events from lesson answers", () => {
     const reelSkill = "no-such-reel-skill";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
-    await flagOn.db.transaction((tx) =>
-      appendCheckPassed(tx, {
-        participantId: casey,
-        seriesId: lesson.seriesId,
-        episodeSlug: lesson.slug,
-        quizId: first.id,
-        reelSkill,
-        occurredAtMs: now,
-        timeZone: TEAM_TIME_ZONE,
-      }),
-    );
+    const insert = await checkPassedInsert({
+      participantId: casey,
+      seriesId: lesson.seriesId,
+      episodeSlug: lesson.slug,
+      quizId: first.id,
+      reelSkill,
+      occurredAtMs: now,
+      timeZone: TEAM_TIME_ZONE,
+    });
 
+    expect(insert).toBeUndefined();
     expect(await storedEvents(flagOn)).toEqual([]);
     const unmapped = warn.mock.calls.filter(([line]) =>
       String(line).includes("skills.reel_skill_unmapped"),
@@ -561,10 +560,12 @@ describe("skill events from lesson answers", () => {
       timeZone: TEAM_TIME_ZONE,
     };
 
-    await flagOn.db.transaction(async (tx) => {
-      await appendCheckPassed(tx, check);
-      await appendCheckPassed(tx, { ...check, occurredAtMs: now + 1_000 });
-    });
+    const firstInsert = await checkPassedInsert(check);
+    const secondInsert = await checkPassedInsert({ ...check, occurredAtMs: now + 1_000 });
+    if (firstInsert === undefined || secondInsert === undefined) {
+      throw new Error("The check must map to a skill event.");
+    }
+    await flagOn.db.batch([firstInsert, secondInsert]);
 
     const rows = await storedEvents(flagOn);
     expect(rows).toHaveLength(1);

@@ -1,5 +1,5 @@
-import { createTableSql, defineTable, dropTableSql, eq, text } from "@lesto/db";
-import type { Db } from "@lesto/db";
+import { createTableSql, defineTable, dropTableSql, eq, rawChanges, text } from "@lesto/db";
+import type { BatchQuery, Db } from "@lesto/db";
 import type { MigrationEntry } from "@lesto/migrate";
 import {
   checkPassedEventSchema,
@@ -77,11 +77,18 @@ export interface PassedCheck {
   readonly timeZone: string;
 }
 
-const insertSkillEventSql = `INSERT INTO skill_events (id, participant_id, event, occurred_at, created_at)
+const insertCheckPassedSql = `INSERT INTO skill_events (id, participant_id, event, occurred_at, created_at)
 VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (id) DO NOTHING`;
 
-export async function appendCheckPassed(tx: Db, check: PassedCheck): Promise<void> {
+/**
+ * The batch statement that stores one check_passed event for a correct
+ * answer, or undefined when the Reel skill is unmapped or the event is
+ * invalid. Its id is derived from the check, so a repeat is a no-op.
+ */
+export async function checkPassedInsert(
+  check: PassedCheck,
+): Promise<BatchQuery<{ changes: number }> | undefined> {
   const skill =
     check.reelSkill === undefined ? undefined : taxonomySkillForReelSkill(check.reelSkill);
   if (skill === undefined) {
@@ -94,7 +101,7 @@ export async function appendCheckPassed(tx: Db, check: PassedCheck): Promise<voi
         itemId: check.quizId,
       }),
     );
-    return;
+    return undefined;
   }
   const sourceId = `${check.seriesId}/${check.episodeSlug}`;
   const occurredAt = new Date(check.occurredAtMs).toISOString();
@@ -118,10 +125,10 @@ export async function appendCheckPassed(tx: Db, check: PassedCheck): Promise<voi
         itemId: check.quizId,
       }),
     );
-    return;
+    return undefined;
   }
   const event = parsed.data;
-  await tx.raw(insertSkillEventSql, [
+  return rawChanges(insertCheckPassedSql, [
     event.id,
     check.participantId,
     JSON.stringify(event),
@@ -136,16 +143,14 @@ export function isCheckPassedShapedId(id: string): boolean {
   return CHECK_PASSED_ID_PATTERN.test(id);
 }
 
-export type AppendSkillEventsOutcome =
-  | { readonly ok: true; readonly recorded: number; readonly duplicates: number }
-  | { readonly ok: false; readonly conflictIndex: number };
-
-export class SkillEventInsertConflict extends Error {
-  constructor(readonly conflictIndex: number) {
-    super(`Skill event ${conflictIndex} was not inserted.`);
-    this.name = "SkillEventInsertConflict";
-  }
+export interface FreshSkillEvent {
+  readonly index: number;
+  readonly event: SkillEvent;
 }
+
+export type SkillEventPlan =
+  | { readonly ok: true; readonly fresh: readonly FreshSkillEvent[]; readonly duplicates: number }
+  | { readonly ok: false; readonly conflictIndex: number };
 
 async function claimsAnotherCheckPassedId(
   participantId: string,
@@ -183,33 +188,84 @@ async function isIdempotentReplay(
   );
 }
 
-export async function appendSkillEvents(
-  tx: Db,
+/**
+ * Sort `events` into the ones to insert and the identical replays of stored
+ * ones, or name the first event whose id is taken by a different event or is
+ * reserved for another check_passed.
+ */
+export async function planSkillEvents(
+  db: Db,
   participantId: string,
   events: readonly SkillEvent[],
-  recordedAtMs: number,
-): Promise<AppendSkillEventsOutcome> {
-  const fresh: { readonly index: number; readonly event: SkillEvent }[] = [];
+): Promise<SkillEventPlan> {
+  const fresh: FreshSkillEvent[] = [];
   for (const [index, event] of events.entries()) {
     if (await claimsAnotherCheckPassedId(participantId, event)) {
       return { ok: false, conflictIndex: index };
     }
-    const replay = await isIdempotentReplay(tx, participantId, event);
+    const replay = await isIdempotentReplay(db, participantId, event);
     if (replay === false) return { ok: false, conflictIndex: index };
     if (replay === undefined) fresh.push({ index, event });
   }
-  const recordedAt = new Date(recordedAtMs).toISOString();
-  for (const { index, event } of fresh) {
-    const inserted = await tx.raw(`${insertSkillEventSql} RETURNING id`, [
-      event.id,
-      participantId,
-      JSON.stringify(event),
-      event.occurredAt,
-      recordedAt,
-    ]);
-    if (inserted.length === 0) throw new SkillEventInsertConflict(index);
+  return { ok: true, fresh, duplicates: events.length - fresh.length };
+}
+
+export const D1_MAX_BOUND_PARAMETERS = 100;
+const SKILL_EVENT_PARAMETER_BUDGET = D1_MAX_BOUND_PARAMETERS - 1;
+const SKILL_EVENT_INSERT_COLUMNS = ["id", "participant_id", "event", "occurred_at", "created_at"];
+export const SKILL_EVENT_ROWS_PER_STATEMENT = Math.floor(
+  SKILL_EVENT_PARAMETER_BUDGET / SKILL_EVENT_INSERT_COLUMNS.length,
+);
+
+/** The primary key a racing insert of the same event id trips. */
+export const SKILL_EVENTS_PRIMARY_KEY = { table: "skill_events", index: "skill_events_pkey" };
+
+function chunked<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let start = 0; start < items.length; start += size) {
+    chunks.push(items.slice(start, start + size));
   }
-  return { ok: true, recorded: fresh.length, duplicates: events.length - fresh.length };
+  return chunks;
+}
+
+/**
+ * Plain INSERTs for `fresh`, several rows per statement and each statement
+ * under D1's bound parameter limit. No ON CONFLICT: an id another write took
+ * after the plan fails the whole batch on the primary key.
+ */
+export function skillEventInserts(
+  participantId: string,
+  fresh: readonly FreshSkillEvent[],
+  recordedAtMs: number,
+): BatchQuery<{ changes: number }>[] {
+  const recordedAt = new Date(recordedAtMs).toISOString();
+  const rowPlaceholders = `(${SKILL_EVENT_INSERT_COLUMNS.map(() => "?").join(", ")})`;
+  return chunked(fresh, SKILL_EVENT_ROWS_PER_STATEMENT).map((rows) =>
+    rawChanges(
+      `INSERT INTO skill_events (${SKILL_EVENT_INSERT_COLUMNS.join(", ")}) VALUES ${rows
+        .map(() => rowPlaceholders)
+        .join(", ")}`,
+      rows.flatMap(({ event }) => [
+        event.id,
+        participantId,
+        JSON.stringify(event),
+        event.occurredAt,
+        recordedAt,
+      ]),
+    ),
+  );
+}
+
+/** The index of the first of `fresh` whose id is now stored, after its insert lost a race. */
+export async function firstTakenIndex(
+  db: Db,
+  fresh: readonly FreshSkillEvent[],
+): Promise<number | undefined> {
+  for (const { index, event } of fresh) {
+    const stored = await db.select().from(skillEvents).where(eq(skillEvents.id, event.id)).get();
+    if (stored !== undefined) return index;
+  }
+  return undefined;
 }
 
 export async function participantSkillEvents(tx: Db, participantId: string): Promise<SkillEvent[]> {
