@@ -6,6 +6,7 @@ import { rosterResponseSchema, teamDirectorySchema } from "@snackday/domain";
 
 import { authenticatedAdult, people } from "./identity";
 import { authorizeTeamOperation } from "./authorization";
+import { readInChunks } from "./chunked-read";
 import { invitations, projectedInvitationStatus } from "./invitations";
 import {
   activeSeasonParticipantRows,
@@ -140,19 +141,21 @@ async function listTeams(c: Context<"/api/teams">, db: Db, sessions: Sessions) {
 }
 
 function activeGuardianEdges(db: Db, participantIds: string[], guardianPersonId?: string) {
-  return db
-    .select()
-    .from(guardianRelationships)
-    .where(
-      and(
-        inList(guardianRelationships.participantId, participantIds),
-        eq(guardianRelationships.status, "active"),
-        ...(guardianPersonId === undefined
-          ? []
-          : [eq(guardianRelationships.guardianPersonId, guardianPersonId)]),
-      ),
-    )
-    .all();
+  return readInChunks(participantIds, (chunk) =>
+    db
+      .select()
+      .from(guardianRelationships)
+      .where(
+        and(
+          inList(guardianRelationships.participantId, chunk),
+          eq(guardianRelationships.status, "active"),
+          ...(guardianPersonId === undefined
+            ? []
+            : [eq(guardianRelationships.guardianPersonId, guardianPersonId)]),
+        ),
+      )
+      .all(),
+  );
 }
 
 /** Per-child invitation state, as the roster projection reports it. */
@@ -190,11 +193,13 @@ async function guardianInvitationCounts(
   const counts = new Map<string, GuardianInvitationCounts>(
     participantIds.map((participantId) => [participantId, emptyInvitationCounts()] as const),
   );
-  const rows = await db
-    .select()
-    .from(invitations)
-    .where(and(eq(invitations.teamId, teamId), inList(invitations.participantId, participantIds)))
-    .all();
+  const rows = await readInChunks(participantIds, (chunk) =>
+    db
+      .select()
+      .from(invitations)
+      .where(and(eq(invitations.teamId, teamId), inList(invitations.participantId, chunk)))
+      .all(),
+  );
 
   const nowIso = new Date(clock()).toISOString();
   for (const row of rows) {
@@ -271,16 +276,13 @@ export async function loadRoster(
   const privateParticipantIds = [...readableParticipantIds];
   const guardianRows =
     privateParticipantIds.length === 0 ? [] : await activeGuardianEdges(db, privateParticipantIds);
-  const personRows = await db
-    .select()
-    .from(people)
-    .where(
-      inList(people.id, [
-        ...participantRows.map((participant) => participant.personId),
-        ...guardianRows.map((guardian) => guardian.guardianPersonId),
-      ]),
-    )
-    .all();
+  const personRows = await readInChunks(
+    [
+      ...participantRows.map((participant) => participant.personId),
+      ...guardianRows.map((guardian) => guardian.guardianPersonId),
+    ],
+    (chunk) => db.select().from(people).where(inList(people.id, chunk)).all(),
+  );
   const peopleById = new Map(personRows.map((person) => [person.id, person] as const));
   const invitationCounts =
     privateParticipantIds.length === 0

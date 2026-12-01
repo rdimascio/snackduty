@@ -2,6 +2,7 @@ import { and, eq, inList } from "@lesto/db";
 import type { Db } from "@lesto/db";
 
 import type { AppServices } from "../lib/server/app-services";
+import { readInChunks } from "../lib/server/chunked-read";
 import type { ApplicationActor } from "../lib/server/coordination-contracts";
 import { createDutyOperations } from "../lib/server/duties";
 import { createEventOperations } from "../lib/server/events";
@@ -73,16 +74,20 @@ export async function assignableTeamAdults(
   ];
   if (candidateIds.length === 0) return [];
 
-  const personRows = await db
-    .select()
-    .from(people)
-    .where(and(inList(people.id, candidateIds), eq(people.status, "active")))
-    .all();
-  const accountRows = await db
-    .select()
-    .from(accounts)
-    .where(and(inList(accounts.personId, candidateIds), eq(accounts.status, "active")))
-    .all();
+  const personRows = await readInChunks(candidateIds, (chunk) =>
+    db
+      .select()
+      .from(people)
+      .where(and(inList(people.id, chunk), eq(people.status, "active")))
+      .all(),
+  );
+  const accountRows = await readInChunks(candidateIds, (chunk) =>
+    db
+      .select()
+      .from(accounts)
+      .where(and(inList(accounts.personId, chunk), eq(accounts.status, "active")))
+      .all(),
+  );
   const withAccount = new Set(accountRows.map((account) => account.personId));
 
   const adults: DutyAdultOption[] = [];

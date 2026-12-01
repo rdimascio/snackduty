@@ -36,6 +36,7 @@ import { z } from "zod";
 import type { SessionService as Sessions } from "./application-contracts";
 import { proofGuard } from "./authorization";
 import type { EvidenceProof, SqlGuard } from "./authorization";
+import { readInChunks } from "./chunked-read";
 import { activeApplicationActor } from "./coordination-actor";
 import type {
   CoordinationOperations,
@@ -316,10 +317,9 @@ export async function projectedDutySlots(tx: Db, teamId: string, occurrenceId: s
       rows.flatMap((row) => (row.assigneePersonId === null ? [] : [row.assigneePersonId])),
     ),
   ];
-  const assignees =
-    assigneeIds.length === 0
-      ? []
-      : await tx.select().from(people).where(inList(people.id, assigneeIds)).all();
+  const assignees = await readInChunks(assigneeIds, (chunk) =>
+    tx.select().from(people).where(inList(people.id, chunk)).all(),
+  );
   const assigneesById = new Map(assignees.map((person) => [person.id, person] as const));
 
   return rows.map((row) =>

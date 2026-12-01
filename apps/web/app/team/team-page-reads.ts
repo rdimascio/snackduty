@@ -3,6 +3,7 @@ import type { Db } from "@lesto/db";
 
 import type { Clock } from "../lib/server/application-contracts";
 import { calendarFeedTokens } from "../lib/server/calendar-feeds";
+import { readInChunks } from "../lib/server/chunked-read";
 import { accounts, people } from "../lib/server/identity";
 import { invitations, projectedInvitationStatus } from "../lib/server/invitations";
 import {
@@ -55,16 +56,20 @@ export async function loadTeamMembers(
   }
 
   const personIds = [...rolesByPerson.keys()];
-  const personRows = await db
-    .select()
-    .from(people)
-    .where(and(inList(people.id, personIds), eq(people.status, "active")))
-    .all();
-  const accountRows = await db
-    .select()
-    .from(accounts)
-    .where(and(inList(accounts.personId, personIds), eq(accounts.status, "active")))
-    .all();
+  const personRows = await readInChunks(personIds, (chunk) =>
+    db
+      .select()
+      .from(people)
+      .where(and(inList(people.id, chunk), eq(people.status, "active")))
+      .all(),
+  );
+  const accountRows = await readInChunks(personIds, (chunk) =>
+    db
+      .select()
+      .from(accounts)
+      .where(and(inList(accounts.personId, chunk), eq(accounts.status, "active")))
+      .all(),
+  );
   const activeAccountPeople = new Set(accountRows.map((account) => account.personId));
 
   const members: TeamMember[] = [];
