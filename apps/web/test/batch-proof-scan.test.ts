@@ -30,7 +30,7 @@ const UNGUARDED_BATCH_ALLOWLIST: BatchAllowlist = {
  */
 const REMAINING_TRANSACTIONS: Readonly<Record<string, number>> = {
   "dev/seed-database.ts": 1,
-  "lib/server/erasure.ts": 2,
+  "lib/server/erasure.ts": 0,
   "lib/server/invitation-outbox.ts": 1,
   "lib/server/invitations.ts": 0,
   "lib/server/roster-import.ts": 1,
