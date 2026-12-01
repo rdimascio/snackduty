@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { VerifiedProviderIdentity } from "../app/lib/server/application-contracts";
 import { createBatchGuard } from "../app/lib/server/authorization";
+import { addSignInClaimMarkers, createEmailSignInSchema } from "../app/lib/server/email-sign-in";
 import {
   authenticationChallenges,
   createAuthentication,
@@ -28,7 +29,13 @@ const start = Date.parse("2026-09-14T18:00:00.000Z");
 
 async function fixture() {
   const { db: sql } = await openSqlite(":memory:");
-  await new Migrator(sql, [createIdentity, createAuthenticationSchema, createBatchGuard]).migrate();
+  await new Migrator(sql, [
+    createIdentity,
+    createAuthenticationSchema,
+    createEmailSignInSchema,
+    createBatchGuard,
+    addSignInClaimMarkers,
+  ]).migrate();
   let now = start;
   const services = await identityServices(sql, { mode: "verified", clock: () => now });
   let verified: VerifiedProviderIdentity = {

@@ -36,23 +36,48 @@ export const EMAIL_SIGN_IN_TTL_MS = 15 * 60 * 1_000;
 export const EMAIL_SIGN_IN_LIMIT_PER_WINDOW = 5;
 const EMAIL_SIGN_IN_TTL_MINUTES = EMAIL_SIGN_IN_TTL_MS / (60 * 1_000);
 const PENDING = "pending";
+const CONSUMED = "consumed";
+
+function emailSignInLinkColumnsV017() {
+  return {
+    id: text("id").primaryKey(),
+    tokenHash: text("token_hash").notNull().unique(),
+    normalizedEmail: text("normalized_email").notNull(),
+    status: text("status").notNull(),
+    createdAt: text("created_at").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    sentAt: text("sent_at"),
+    consumedAt: text("consumed_at"),
+  };
+}
+
+const emailSignInLinksV017 = defineTable("email_sign_in_links", emailSignInLinkColumnsV017());
 
 export const emailSignInLinks = defineTable("email_sign_in_links", {
-  id: text("id").primaryKey(),
-  tokenHash: text("token_hash").notNull().unique(),
-  normalizedEmail: text("normalized_email").notNull(),
-  status: text("status").notNull(),
-  createdAt: text("created_at").notNull(),
-  expiresAt: text("expires_at").notNull(),
-  sentAt: text("sent_at"),
-  consumedAt: text("consumed_at"),
+  ...emailSignInLinkColumnsV017(),
+  consumedBy: text("consumed_by"),
 });
+
+/** Each redeem attempt writes its own id into the claim it consumes, so a batch can tell it won. */
+export const addSignInClaimMarkers: MigrationEntry = {
+  version: "023_add_sign_in_claim_markers",
+  migration: {
+    up: async (schema) => {
+      await schema.execute("ALTER TABLE authentication_challenges ADD COLUMN consumed_by TEXT");
+      await schema.execute("ALTER TABLE email_sign_in_links ADD COLUMN consumed_by TEXT");
+    },
+    down: async (schema) => {
+      await schema.execute("ALTER TABLE email_sign_in_links DROP COLUMN consumed_by");
+      await schema.execute("ALTER TABLE authentication_challenges DROP COLUMN consumed_by");
+    },
+  },
+};
 
 export const createEmailSignInSchema: MigrationEntry = {
   version: "017_create_email_sign_in_links",
   migration: {
     up: async (schema) => {
-      await schema.execute(createTableSql(emailSignInLinks, schema.dialect));
+      await schema.execute(createTableSql(emailSignInLinksV017, schema.dialect));
       await schema.addIndex("email_sign_in_links", ["normalized_email", "created_at"]);
       await schema.addIndex("email_sign_in_links", ["expires_at"]);
     },
@@ -236,19 +261,15 @@ export function createEmailSignIn(options: EmailSignInOptions): EmailSignInOpera
 
     async verify(input) {
       const { db } = options;
-      const identity = await redeemSignInClaim(db, async () => {
+      const identity = await redeemSignInClaim(db, async (attemptId) => {
         const nowIso = new Date(options.clock()).toISOString();
         const link = await liveLink(db, input.token, nowIso);
         if (link === undefined) return undefined;
         return {
           now: nowIso,
-          live: {
-            sql: "EXISTS (SELECT 1 FROM email_sign_in_links WHERE email_sign_in_links.id = ? AND email_sign_in_links.status = ? AND email_sign_in_links.consumed_at IS NULL AND email_sign_in_links.expires_at > ?)",
-            params: [link.id, PENDING, nowIso],
-          },
           consume: db
             .update(emailSignInLinks)
-            .set({ status: "consumed", consumedAt: nowIso })
+            .set({ status: CONSUMED, consumedAt: nowIso, consumedBy: attemptId })
             .where(
               and(
                 eq(emailSignInLinks.id, link.id),
@@ -257,6 +278,10 @@ export function createEmailSignIn(options: EmailSignInOptions): EmailSignInOpera
                 gt(emailSignInLinks.expiresAt, nowIso),
               ),
             ),
+          consumedBy: {
+            sql: "EXISTS (SELECT 1 FROM email_sign_in_links WHERE email_sign_in_links.id = ? AND email_sign_in_links.status = ? AND email_sign_in_links.consumed_by = ?)",
+            params: [link.id, CONSUMED, attemptId],
+          },
           provider: "email",
           identity: {
             issuer: EMAIL_SIGN_IN_ISSUER,

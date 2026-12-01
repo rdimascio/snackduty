@@ -67,7 +67,6 @@ import type {
   CoordinationServices,
 } from "./coordination-contracts";
 import { dutySlots, newDutySlotRow, projectDutySlot, projectedDutySlot } from "./duties";
-import { errorChain } from "./error-chain";
 import { eventCreationReceipts } from "./event-creation-receipts";
 import { instantFromWallTime, isValidTimeZone, scheduleDates } from "./event-time";
 import { authenticatedAdult, people } from "./identity";
@@ -81,6 +80,7 @@ import {
 } from "./occurrence-access";
 import { participants } from "./roster";
 import { readableActiveTeam, teamAccess } from "./teams";
+import { isUniqueViolation } from "./unique-violation";
 
 export { eventOccurrences, eventSeries } from "./occurrence-access";
 
@@ -399,24 +399,6 @@ async function eventCreationReceipt(
     .get();
 }
 
-/**
- * Whether `error`, or a cause under it, is the UNIQUE index `index` on `table`
- * refusing a row. SQLite names the table in its message; Postgres names the
- * index in its `constraint` field and its message.
- */
-function isUniqueViolation(error: unknown, table: string, index: string): boolean {
-  return errorChain(error).some((link) => {
-    if (!(link instanceof Error)) return false;
-    const fields = link as { readonly code?: unknown; readonly constraint?: unknown };
-    const sqlite = link.message.includes(`UNIQUE constraint failed: ${table}.`);
-    const postgres =
-      fields.code === POSTGRES_UNIQUE_VIOLATION &&
-      (fields.constraint === index || link.message.includes(`"${index}"`));
-    return sqlite || postgres;
-  });
-}
-
-const POSTGRES_UNIQUE_VIOLATION = "23505";
 const EVENT_CREATION_RECEIPTS_TABLE = "event_creation_receipts";
 const EVENT_CREATION_RECEIPTS_REQUEST_INDEX = "event_creation_receipts_request_idx";
 const EVENT_OCCURRENCES_TABLE = "event_occurrences";

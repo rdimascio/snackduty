@@ -10,7 +10,8 @@ import type { Db, SqlDatabase } from "@lesto/db";
 import type { MigrationEntry } from "@lesto/migrate";
 import { z } from "zod";
 import type { SessionService } from "./application-contracts";
-import { isUniqueViolationOn } from "./unique-violation";
+import { isUniqueViolationOf } from "./unique-violation";
+import type { UniqueIndex } from "./unique-violation";
 
 export const people = defineTable("people", {
   id: text("id").primaryKey(),
@@ -172,15 +173,13 @@ function isFixtureValid(
   );
 }
 
-class DevelopmentIdentityUnavailableError extends Error {
-  constructor() {
-    super("Development identity is unavailable.");
-  }
-}
-
+const DEVELOPMENT_IDENTITY_UNAVAILABLE = "Development identity is unavailable.";
 const PERSONA_ATTEMPTS = 2;
 const PERSONA_RACED = Symbol("development persona raced");
-const PERSONA_TABLES = ["people", "accounts"] as const;
+const PERSONA_PRIMARY_KEYS: readonly UniqueIndex[] = [
+  { table: "people", index: "people_pkey" },
+  { table: "accounts", index: "accounts_pkey" },
+];
 
 /**
  * Idempotently ensure ONE allowlisted persona's fixed Person+Account pair.
@@ -198,10 +197,14 @@ export async function ensureDevelopmentPersona(
     const outcome = await ensurePersonaRows(db, fixture);
     if (outcome !== PERSONA_RACED) return outcome;
   }
-  throw new DevelopmentIdentityUnavailableError();
+  throw new Error(DEVELOPMENT_IDENTITY_UNAVAILABLE);
 }
 
-/** Both rows absent: insert both in one batch, whose primary keys refuse a racing second insert. */
+/**
+ * Both rows absent: insert both in one batch, whose primary keys refuse a
+ * racing second insert. One row without the other may be another sign-in's
+ * batch landing between the two reads, so it reads again before refusing.
+ */
 async function ensurePersonaRows(
   db: Db,
   fixture: DevPersonaFixture,
@@ -217,9 +220,11 @@ async function ensurePersonaRows(
     .where(eq(accounts.id, fixture.accountId))
     .get();
 
+  const tornRead = (existingPerson === undefined) !== (existingAccount === undefined);
+  if (tornRead) return PERSONA_RACED;
   if (existingPerson !== undefined || existingAccount !== undefined) {
     if (!isFixtureValid(fixture, existingPerson, existingAccount)) {
-      throw new DevelopmentIdentityUnavailableError();
+      throw new Error(DEVELOPMENT_IDENTITY_UNAVAILABLE);
     }
     return personaProjection(fixture);
   }
@@ -243,7 +248,7 @@ async function ensurePersonaRows(
       }),
     ]);
   } catch (error) {
-    if (isUniqueViolationOn(error, PERSONA_TABLES)) return PERSONA_RACED;
+    if (isUniqueViolationOf(error, PERSONA_PRIMARY_KEYS)) return PERSONA_RACED;
     throw error;
   }
   return personaProjection(fixture);

@@ -11,7 +11,8 @@ import type {
 } from "./application-contracts";
 import { abortUnless, isBatchGuardAbort } from "./authorization";
 import type { SqlGuard } from "./authorization";
-import { isUniqueViolationOn } from "./unique-violation";
+import { isUniqueViolationOf } from "./unique-violation";
+import type { UniqueIndex } from "./unique-violation";
 import {
   type AdultIdentity,
   accounts,
@@ -31,17 +32,30 @@ const CHALLENGE_TTL_MS = 10 * 60 * 1_000;
 const CONSENT_VERSION = "adult-v1";
 const APPLE_PROVIDER = "apple";
 const PENDING = "pending";
+const CONSUMED = "consumed";
 const ACTIVE = "active";
 const verifiedEmailSchema = z.email().trim().toLowerCase();
 
+function authenticationChallengeColumnsV010() {
+  return {
+    id: text("id").primaryKey(),
+    provider: text("provider").notNull(),
+    nonceHash: text("nonce_hash").notNull(),
+    status: text("status").notNull(),
+    createdAt: text("created_at").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    consumedAt: text("consumed_at"),
+  };
+}
+
+const authenticationChallengesV010 = defineTable(
+  "authentication_challenges",
+  authenticationChallengeColumnsV010(),
+);
+
 export const authenticationChallenges = defineTable("authentication_challenges", {
-  id: text("id").primaryKey(),
-  provider: text("provider").notNull(),
-  nonceHash: text("nonce_hash").notNull(),
-  status: text("status").notNull(),
-  createdAt: text("created_at").notNull(),
-  expiresAt: text("expires_at").notNull(),
-  consumedAt: text("consumed_at"),
+  ...authenticationChallengeColumnsV010(),
+  consumedBy: text("consumed_by"),
 });
 
 export const providerIdentityLinks = defineTable("provider_identity_links", {
@@ -84,7 +98,7 @@ export const createAuthenticationSchema: MigrationEntry = {
   version: "010_create_authentication",
   migration: {
     up: async (schema) => {
-      await schema.execute(createTableSql(authenticationChallenges, schema.dialect));
+      await schema.execute(createTableSql(authenticationChallengesV010, schema.dialect));
       await schema.execute(createTableSql(providerIdentityLinks, schema.dialect));
       await schema.execute(createTableSql(verifiedIdentityEmails, schema.dialect));
       await schema.execute(createTableSql(adultConsents, schema.dialect));
@@ -363,36 +377,45 @@ async function planProviderIdentity(
   };
 }
 
-const IDENTITY_TABLES = [
-  "people",
-  "accounts",
-  "provider_identity_links",
-  "verified_identity_emails",
-  "adult_consents",
-] as const;
+/** The indexes two first sign-ins for one subject or one account can both reach. */
+const SIGN_IN_RACE_INDEXES: readonly UniqueIndex[] = [
+  {
+    table: "provider_identity_links",
+    index: "idx_provider_identity_links_provider_issuer_subject",
+  },
+  {
+    table: "verified_identity_emails",
+    index: "idx_verified_identity_emails_account_id_normalized_email",
+  },
+  { table: "adult_consents", index: "idx_adult_consents_account_id_policy_version" },
+];
 
-const STATE_CHANGED = Symbol("sign-in state changed");
 const SIGN_IN_ATTEMPTS = 2;
 
-/** A single-use sign-in proof (an Apple challenge or an email link), read at `now`. */
+type ClaimOutcome =
+  | { readonly kind: "done"; readonly identity: AdultIdentity | undefined }
+  | { readonly kind: "changed"; readonly error: unknown };
+
+/**
+ * A single-use sign-in proof (an Apple challenge or an email link), read at
+ * `now`. `consume` marks it used by `attemptId` only while it is still live,
+ * and `consumedBy` holds only when that attempt's consume landed.
+ */
 export interface SignInClaim {
   readonly now: string;
-  readonly live: SqlGuard;
   readonly consume: BatchQuery<{ readonly changes: number }>;
+  readonly consumedBy: SqlGuard;
   readonly provider: SignInProvider;
   readonly identity: VerifiedProviderIdentity;
   readonly displayName: string | undefined;
 }
 
 /**
- * One batch: the claim is still live, the claim is consumed, the identity
- * rows are written, and the identity rows hold what the plan read and wrote.
+ * One batch: consume the claim, abort unless this attempt consumed it, write
+ * the identity rows, and abort unless they hold what the plan read and wrote.
  * The claim stays consumed when its account is no longer active.
  */
-async function writeSignInClaim(
-  db: Db,
-  claim: SignInClaim,
-): Promise<AdultIdentity | undefined | typeof STATE_CHANGED> {
+async function writeSignInClaim(db: Db, claim: SignInClaim): Promise<ClaimOutcome> {
   const plan = await planProviderIdentity(
     db,
     claim.provider,
@@ -401,17 +424,16 @@ async function writeSignInClaim(
     claim.now,
   );
   try {
-    const [, consumed] = await db.batch([
-      abortUnless(claim.live),
+    await db.batch([
       claim.consume,
+      abortUnless(claim.consumedBy),
       ...(plan?.writes ?? []),
       ...(plan === undefined ? [] : [abortUnless(plan.guard)]),
     ]);
-    const wonClaim = consumed.changes === 1;
-    return wonClaim ? plan?.projected : undefined;
+    return { kind: "done", identity: plan?.projected };
   } catch (error) {
-    if (isBatchGuardAbort(error) || isUniqueViolationOn(error, IDENTITY_TABLES)) {
-      return STATE_CHANGED;
+    if (isBatchGuardAbort(error) || isUniqueViolationOf(error, SIGN_IN_RACE_INDEXES)) {
+      return { kind: "changed", error };
     }
     throw error;
   }
@@ -420,19 +442,24 @@ async function writeSignInClaim(
 /**
  * Redeem a single-use claim into an adult identity, reading the claim again
  * for each attempt. A claim used, expired or raced by another sign-in before
- * the batch ran writes nothing and is tried once more with fresh reads.
+ * the batch ran writes nothing and is tried once more with fresh reads; a
+ * second lost guard answers like a used claim, and a second unique race
+ * throws.
  */
 export async function redeemSignInClaim(
   db: Db,
-  readClaim: () => Promise<SignInClaim | undefined>,
+  readClaim: (attemptId: string) => Promise<SignInClaim | undefined>,
 ): Promise<AdultIdentity | undefined> {
+  let lastError: unknown;
   for (let attempt = 0; attempt < SIGN_IN_ATTEMPTS; attempt += 1) {
-    const claim = await readClaim();
+    const claim = await readClaim(`sign_in_attempt_${crypto.randomUUID()}`);
     if (claim === undefined) return undefined;
     const outcome = await writeSignInClaim(db, claim);
-    if (outcome !== STATE_CHANGED) return outcome;
+    if (outcome.kind === "done") return outcome.identity;
+    lastError = outcome.error;
   }
-  return undefined;
+  if (isBatchGuardAbort(lastError)) return undefined;
+  throw lastError;
 }
 
 /** Create a session for a resolved account and return its Set-Cookie value. */
@@ -487,27 +514,28 @@ export function createAuthentication(options: AuthenticationOptions): Authentica
       const verified = await options.appleVerifier.verify(input.identityToken, challenge.nonceHash);
       if (verified === undefined) return undefined;
       const { db } = options;
-      const identity = await redeemSignInClaim(db, async () => {
+      const identity = await redeemSignInClaim(db, async (attemptId) => {
         const live = await pendingAppleChallenge(db, input.challengeId);
         const clockNow = options.clock();
         if (live === undefined || Date.parse(live.expiresAt) <= clockNow) return undefined;
         const now = new Date(clockNow).toISOString();
         return {
           now,
-          live: {
-            sql: "EXISTS (SELECT 1 FROM authentication_challenges WHERE authentication_challenges.id = ? AND authentication_challenges.provider = ? AND authentication_challenges.status = ? AND authentication_challenges.expires_at > ?)",
-            params: [live.id, APPLE_PROVIDER, PENDING, now],
-          },
           consume: db
             .update(authenticationChallenges)
-            .set({ status: "consumed", consumedAt: now })
+            .set({ status: CONSUMED, consumedAt: now, consumedBy: attemptId })
             .where(
               and(
                 eq(authenticationChallenges.id, live.id),
+                eq(authenticationChallenges.provider, APPLE_PROVIDER),
                 eq(authenticationChallenges.status, PENDING),
                 gt(authenticationChallenges.expiresAt, now),
               ),
             ),
+          consumedBy: {
+            sql: "EXISTS (SELECT 1 FROM authentication_challenges WHERE authentication_challenges.id = ? AND authentication_challenges.status = ? AND authentication_challenges.consumed_by = ?)",
+            params: [live.id, CONSUMED, attemptId],
+          },
           provider: APPLE_PROVIDER,
           identity: verified,
           displayName: input.displayName,

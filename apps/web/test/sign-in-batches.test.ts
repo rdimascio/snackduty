@@ -24,6 +24,7 @@ import {
   identityServices,
 } from "../app/lib/server/identity";
 import { registerSessionRoutes } from "../app/lib/server/session-routes";
+import { isUniqueViolationOf } from "../app/lib/server/unique-violation";
 
 const START = Date.parse("2026-11-30T12:00:00.000Z");
 const START_ISO = new Date(START).toISOString();
@@ -81,13 +82,47 @@ function emailSignIn(setup: Fixture, db: Db = setup.db) {
   });
 }
 
-function appleSignIn(setup: Fixture, db: Db = setup.db) {
+/** `db` whose `nth` select waits for `hook` before it reads, so a write can land between two reads. */
+function beforeSelect(db: Db, nth: number, hook: () => Promise<void>): Db {
+  let selects = 0;
+  const deferred = <T extends object>(builder: T): T =>
+    new Proxy(builder, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target) as unknown;
+        if (typeof value !== "function") return value;
+        const method = value as (...args: unknown[]) => unknown;
+        if (property === "get" || property === "all") {
+          return async (...args: unknown[]) => {
+            await hook();
+            return method.apply(target, args);
+          };
+        }
+        return (...args: unknown[]) => deferred(method.apply(target, args) as object);
+      },
+    });
+  return new Proxy(db, {
+    get(target, property, receiver) {
+      if (property !== "select") return Reflect.get(target, property, receiver) as unknown;
+      return (...args: Parameters<Db["select"]>) => {
+        selects += 1;
+        const builder = target.select(...args);
+        return selects === nth ? deferred(builder) : builder;
+      };
+    },
+  });
+}
+
+function appleSignIn(
+  setup: Fixture,
+  db: Db = setup.db,
+  identity: VerifiedProviderIdentity = APPLE_IDENTITY,
+) {
   return createAuthentication({
     db,
     sessions: setup.sessions,
     clock: () => START,
     secureCookies: true,
-    appleVerifier: { verify: () => Promise.resolve(APPLE_IDENTITY) },
+    appleVerifier: { verify: () => Promise.resolve(identity) },
   });
 }
 
@@ -227,6 +262,27 @@ describe("email link redeem batch", () => {
     expect(await linkState(setup.sql)).toEqual([{ status: "pending", consumed_at: null }]);
   });
 
+  it("signs nobody in when the linked account is deactivated after the read", async () => {
+    const setup = await fixture();
+    const operations = emailSignIn(setup);
+    const firstVisit = await operations.verify({
+      token: await storedLink(setup),
+      adultConsent: true,
+    });
+    const accountId = firstVisit?.identity.account.id ?? "";
+    const token = await storedLink(setup);
+    const deactivated = beforeNextBatch(setup.db, async () => {
+      await setup.sql
+        .prepare("UPDATE accounts SET status = 'revoked' WHERE id = ?")
+        .run([accountId]);
+    });
+
+    expect(
+      await emailSignIn(setup, deactivated).verify({ token, adultConsent: true }),
+    ).toBeUndefined();
+    expect(await rowCount(setup.sql, "lesto_sessions")).toBe(1);
+  });
+
   it("answers a replay and a redeem that lost its link with the same 401 body", async () => {
     const setup = await fixture();
     const app = await createApp({
@@ -360,6 +416,78 @@ describe("Apple sign-in batch", () => {
     expect(await identityRowCounts(setup.sql)).toEqual(NO_IDENTITY_ROWS);
   });
 
+  it("signs in only one of two subjects racing one challenge", async () => {
+    const setup = await fixture();
+    const challenge = await appleSignIn(setup).challenge();
+    const otherSubject = { ...APPLE_IDENTITY, subject: "apple-subject-other" };
+    let winner: Awaited<ReturnType<ReturnType<typeof appleSignIn>["signIn"]>>;
+    const raced = beforeNextBatch(setup.db, async () => {
+      winner = await appleSignIn(setup, setup.db, otherSubject).signIn({
+        challengeId: challenge.challengeId,
+        identityToken: "provider-token-other",
+        adultConsent: true,
+      });
+    });
+
+    const loser = await appleSignIn(setup, raced).signIn({
+      challengeId: challenge.challengeId,
+      identityToken: "provider-token",
+      adultConsent: true,
+    });
+
+    expect(winner).toBeDefined();
+    expect(loser).toBeUndefined();
+    expect(await identityRowCounts(setup.sql)).toEqual({
+      people: 1,
+      accounts: 1,
+      links: 1,
+      emails: 1,
+      consents: 1,
+      sessions: 1,
+    });
+  });
+
+  it("writes nothing and leaves the challenge pending when it expires after the read", async () => {
+    const setup = await fixture();
+    const challenge = await appleSignIn(setup).challenge();
+    const expiredMeanwhile = beforeNextBatch(setup.db, async () => {
+      await setup.sql
+        .prepare("UPDATE authentication_challenges SET expires_at = ? WHERE id = ?")
+        .run([START_ISO, challenge.challengeId]);
+    });
+
+    expect(
+      await appleSignIn(setup, expiredMeanwhile).signIn({
+        challengeId: challenge.challengeId,
+        identityToken: "provider-token",
+        adultConsent: true,
+      }),
+    ).toBeUndefined();
+    expect(await identityRowCounts(setup.sql)).toEqual(NO_IDENTITY_ROWS);
+    expect(
+      await setup.sql
+        .prepare("SELECT status, consumed_at FROM authentication_challenges WHERE id = ?")
+        .get([challenge.challengeId]),
+    ).toEqual({ status: "pending", consumed_at: null });
+  });
+
+  it("throws a unique race that repeats on the retry instead of answering 401", async () => {
+    const setup = await fixture();
+    await setup.sql.exec(
+      "CREATE TRIGGER refuse_links BEFORE INSERT ON provider_identity_links BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: provider_identity_links.subject'); END",
+    );
+    const challenge = await appleSignIn(setup).challenge();
+
+    await expect(
+      appleSignIn(setup).signIn({
+        challengeId: challenge.challengeId,
+        identityToken: "provider-token",
+        adultConsent: true,
+      }),
+    ).rejects.toThrow("UNIQUE constraint failed: provider_identity_links.subject");
+    expect(await identityRowCounts(setup.sql)).toEqual(NO_IDENTITY_ROWS);
+  });
+
   it("answers a replayed challenge with the same 401 as before", async () => {
     const setup = await fixture();
     const app = await createApp({
@@ -384,6 +512,23 @@ describe("Apple sign-in batch", () => {
   });
 });
 
+describe("isUniqueViolationOf on the Postgres error shape", () => {
+  const postgresError = (constraint: string) =>
+    Object.assign(new Error(`duplicate key value violates unique constraint "${constraint}"`), {
+      code: "23505",
+      constraint,
+    });
+
+  it("matches the named index exactly and no other index on the same table", () => {
+    const accountsPrimaryKey = [{ table: "accounts", index: "accounts_pkey" }];
+
+    expect(isUniqueViolationOf(postgresError("accounts_pkey"), accountsPrimaryKey)).toBe(true);
+    expect(isUniqueViolationOf(postgresError("accounts_person_id_key"), accountsPrimaryKey)).toBe(
+      false,
+    );
+  });
+});
+
 describe("development persona batch", () => {
   it("returns the fixture when another sign-in created it after the read", async () => {
     const setup = await fixture();
@@ -396,5 +541,31 @@ describe("development persona batch", () => {
     expect(identity.account.id).toBe(DEV_PERSONAS.default.accountId);
     expect(await rowCount(setup.sql, "people")).toBe(1);
     expect(await rowCount(setup.sql, "accounts")).toBe(1);
+  });
+
+  it("reads again when another sign-in creates the fixture between its two reads", async () => {
+    const setup = await fixture();
+    const torn = beforeSelect(setup.db, 2, async () => {
+      await ensureDevelopmentPersona(setup.db, "default");
+    });
+
+    const identity = await ensureDevelopmentPersona(torn, "default");
+
+    expect(identity.account.id).toBe(DEV_PERSONAS.default.accountId);
+    expect(await rowCount(setup.sql, "people")).toBe(1);
+    expect(await rowCount(setup.sql, "accounts")).toBe(1);
+  });
+
+  it("still refuses a fixture with only one of its two rows", async () => {
+    const setup = await fixture();
+    await setup.sql
+      .prepare(
+        "INSERT INTO people (id, display_name, status, created_at, updated_at) VALUES (?, ?, 'active', ?, ?)",
+      )
+      .run([DEV_PERSONAS.default.personId, DEV_PERSONAS.default.displayName, START_ISO, START_ISO]);
+
+    await expect(ensureDevelopmentPersona(setup.db, "default")).rejects.toThrow(
+      "Development identity is unavailable.",
+    );
   });
 });
