@@ -141,27 +141,6 @@ describe("remote runtime configuration", () => {
     expect(runtimeConfiguration(valid).appleClientId).toBe("com.snackday.runtime-fixture");
   });
 
-  it("enables email only when the sender and the provider key are both set", () => {
-    expect(runtimeConfiguration(valid).email).toBeUndefined();
-    expect(
-      runtimeConfiguration({
-        ...valid,
-        SNACKDAY_EMAIL_FROM: "Snackday <team@mail.snackduty.test>",
-        RESEND_API_KEY: "re_fixture",
-      }).email,
-    ).toEqual({
-      provider: "resend",
-      from: "Snackday <team@mail.snackduty.test>",
-      apiKey: "re_fixture",
-    });
-    expect(() =>
-      runtimeConfiguration({ ...valid, SNACKDAY_EMAIL_FROM: "team@mail.snackduty.test" }),
-    ).toThrow(RuntimeConfigurationError);
-    expect(() => runtimeConfiguration({ ...valid, RESEND_API_KEY: "re_fixture" })).toThrow(
-      RuntimeConfigurationError,
-    );
-  });
-
   it("defaults to a container listener and withholds credential paths until explicitly safe", () => {
     expect(runtimeConfiguration(valid)).toMatchObject({
       mode: "staging",

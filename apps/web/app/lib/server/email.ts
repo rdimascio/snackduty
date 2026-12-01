@@ -1,10 +1,8 @@
 /**
- * The email PORT shared by invitation delivery and email sign-in links. A
- * transport sends one plain-text message; it never logs the message, because
- * the body carries a live bearer link.
+ * The email PORT shared by invitation delivery, email sign-in links and coach
+ * lesson requests. A transport sends one plain-text message; it never logs the
+ * message, because the body can carry a live bearer link.
  */
-
-import { PERMANENT_FAILURE } from "@lesto/queue";
 
 export interface EmailMessage {
   readonly to: string;
@@ -12,7 +10,7 @@ export interface EmailMessage {
   readonly text: string;
   /** The provider's Reply-To header. */
   readonly replyTo?: string;
-  /** Forwarded to the provider so a retried send never delivers twice. */
+  /** One key per message; a test transport uses it to refuse a second delivery. */
   readonly idempotencyKey: string;
 }
 
@@ -20,14 +18,9 @@ export interface EmailTransport {
   send(message: EmailMessage): Promise<void>;
 }
 
-/**
- * A provider rejection that no retry can fix (bad address, bad request). It
- * carries the `@lesto/queue` permanent-failure flag, so an outbox job that
- * throws it retires at once instead of burning its remaining attempts.
- */
+/** A send no retry can fix inside this message (bad address, no verified recipient). */
 export class PermanentEmailError extends Error {
   readonly code = "EMAIL_PERMANENT_FAILURE";
-  readonly [PERMANENT_FAILURE] = true as const;
 }
 
 export interface RecordingEmailTransport extends EmailTransport {

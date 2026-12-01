@@ -9,10 +9,7 @@ import type { AppleIdentityVerifier, Clock } from "../app/lib/server/application
 import { createApplication } from "../app/lib/server/composition";
 import { identityServices } from "../app/lib/server/identity";
 import { createAppleIdentityVerifier } from "../app/lib/server/apple-identity";
-import type {
-  InvitationOutbox,
-  InvitationPayloadCipher,
-} from "../app/lib/server/invitation-outbox";
+import type { InvitationEmail, InvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import type { InviteDeliverer } from "../app/lib/server/invite-delivery";
 import { verifiedRecipientEmails } from "../app/lib/server/authentication";
 import type { EmailTransport } from "../app/lib/server/email";
@@ -43,7 +40,7 @@ export interface RuntimeApplication {
   readonly sql: SqlDatabase;
   readonly sessions: Sessions;
   readonly migrationsApplied: readonly string[];
-  readonly outbox: InvitationOutbox | undefined;
+  readonly invitationEmail: InvitationEmail | undefined;
   readonly lessonRequests: LessonRequestOperations;
   close(): Promise<void>;
 }
@@ -147,7 +144,7 @@ export async function openRuntimeApplication(
     const app = withBrandPolicy(
       remoteSafetyPolicy(withRuntimeRelease(withRuntimeAssets(kernel), configuration.release), {
         invitationDeliveryAvailable:
-          configuredInviteDelivery !== undefined && application.outbox !== undefined,
+          configuredInviteDelivery !== undefined && application.invitationEmail !== undefined,
         upstreamCredentialPathLoggingSafe: configuration.upstreamCredentialPathLoggingSafe,
       }),
       tenants,
@@ -159,7 +156,7 @@ export async function openRuntimeApplication(
       sql: database.sql,
       sessions,
       migrationsApplied: kernel.migrationsApplied,
-      outbox: application.outbox,
+      invitationEmail: application.invitationEmail,
       lessonRequests: application.lessonRequests,
       close,
     };

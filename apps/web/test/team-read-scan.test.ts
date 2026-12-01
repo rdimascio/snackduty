@@ -15,8 +15,8 @@ const TEST_FILE = /\.test\.tsx?$/u;
 const CROSS_ORGANIZATION_READS: TeamReadAllowlist = {
   "lib/server/erasure.ts#soleOwnedTeams":
     "account erasure is global: one person can own teams in several organizations",
-  "lib/server/invitation-outbox.ts#outboxTeamScope":
-    "the invitation outbox job runs with no request, so it reads the team's own organization",
+  "lib/server/invitation-sends.ts#emailTeamScope":
+    "an invitation email send runs with no request, so it reads the team's own organization",
 };
 
 async function appTeamReads(): Promise<TeamReadSite[]> {

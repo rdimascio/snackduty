@@ -6,7 +6,7 @@ import { devInviteDeliverer } from "./app/lib/server/invite-delivery";
 import { createAppleIdentityVerifier } from "./app/lib/server/apple-identity";
 import { unavailableInviteDeliverer } from "./runtime/delivery";
 import { runtimeConfiguration } from "./runtime/config";
-import { aesGcmInvitationPayloadCipher } from "./app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "./app/lib/server/invitation-sends";
 import { reelLessonCatalog } from "./app/lessons/catalog";
 import { routeBrands, secureBrands } from "./app/server/brand-routing";
 import { tenantResolver } from "./app/tenant/tenant";

@@ -22,9 +22,10 @@ The runtime fails closed:
 - `SNACKDAY_PUBLIC_BASE_URL` must be a credential-free HTTPS origin.
 - Development sign-in is disabled in composition and `/api/dev/*` is withheld at
   the serving boundary.
-- Invitation create/resend returns 503 until email is configured
-  (`SNACKDAY_EMAIL_FROM`, `RESEND_API_KEY` and `SNACKDAY_INVITATION_OUTBOX_KEY`).
-  It never reports a memory-only delivery as success.
+- Invitation create/resend returns 503 until an email transport adapter and
+  `SNACKDAY_INVITATION_OUTBOX_KEY` are configured. This runtime has no email
+  provider of its own; the Cloudflare Worker sends through its `send_email`
+  binding. It never reports a memory-only delivery as success.
 - Email-link sign-in (`/sign-in`, `POST /api/auth/email/start`, `/preview` and
   `/verify`) answers 503 until email is configured. Apple sign-in
   is enabled only when `SNACKDAY_APPLE_CLIENT_ID` is set.
@@ -41,8 +42,6 @@ The runtime fails closed:
 | `LESTO_DB`                                       | `/data/snackduty/snackduty.db` | Absolute path on the mounted persistent volume                                    |
 | `SNACKDAY_PUBLIC_BASE_URL`                       | `https://staging.example.com`  | Public HTTPS origin, without credentials/query/fragment                           |
 | `SNACKDAY_APPLE_CLIENT_ID`                       | `com.snackday.app`             | Optional exact registered Apple token audience; unset disables Apple sign-in      |
-| `SNACKDAY_EMAIL_FROM`                            | `Snackday <team@mail.example>` | Optional sender on a Resend-verified domain; set together with `RESEND_API_KEY`   |
-| `RESEND_API_KEY`                                 | Secret store only              | Optional Resend API key; set together with `SNACKDAY_EMAIL_FROM`                  |
 | `SNACKDAY_INVITATION_OUTBOX_KEY`                 | Secret store only              | Canonical base64 32-byte encryption key, required when email is configured        |
 | `SNACKDAY_COACH_REQUEST_TO`                      | `coach@example.com`            | Optional; one address for coach lesson request emails; unset stores requests only |
 | `HOST`                                           | `0.0.0.0`                      | Optional; defaults to `0.0.0.0`                                                   |

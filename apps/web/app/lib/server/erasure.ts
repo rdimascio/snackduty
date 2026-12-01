@@ -16,7 +16,8 @@ import {
   people,
   revokeAllAccountSessions,
 } from "./identity";
-import { invitationOutbox } from "./invitation-outbox";
+import { EMAIL_CANCELLED, EMAIL_PENDING } from "./email-status";
+import { invitationSends } from "./invitation-sends";
 import { invitations } from "./invitations";
 import { isManagingGuardian, lessonAnswers } from "../../lessons/lessons";
 import { sameDisplayName } from "./people-identity";
@@ -108,8 +109,8 @@ export async function eraseParticipant(tx: Db, participantId: string): Promise<v
   const invitationIds = childInvitations.map((row) => row.id);
   if (invitationIds.length > 0) {
     await tx
-      .delete(invitationOutbox)
-      .where(inList(invitationOutbox.invitationId, invitationIds))
+      .delete(invitationSends)
+      .where(inList(invitationSends.invitationId, invitationIds))
       .run();
     await tx.delete(invitations).where(inList(invitations.id, invitationIds)).run();
   }
@@ -253,16 +254,12 @@ export async function eraseAccount(
     eq(invitations.acceptedByPersonId, identity.personId),
     inList(invitations.recipientEmail, addresses),
   );
-  const received = await tx.select().from(invitations).where(addressedToThisAdult).all();
   await tx
-    .delete(invitationOutbox)
-    .where(
-      inList(
-        invitationOutbox.invitationId,
-        received.map((row) => row.id),
-      ),
-    )
+    .update(invitations)
+    .set({ emailStatus: EMAIL_CANCELLED })
+    .where(and(eq(invitations.emailStatus, EMAIL_PENDING), addressedToThisAdult))
     .run();
+  await tx.update(invitations).set({ emailPayload: null }).where(addressedToThisAdult).run();
   await tx
     .update(invitations)
     .set({ status: ENDED, updatedAt: nowIso })

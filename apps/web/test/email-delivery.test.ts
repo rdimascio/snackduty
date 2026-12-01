@@ -1,10 +1,11 @@
-import { isPermanentFailure } from "@lesto/queue";
 import { describe, expect, it } from "vitest";
 
-import { recordingEmailTransport } from "../app/lib/server/email";
+import { cloudflareEmailTransport } from "../app/lib/server/cloudflare-email";
+import type { CloudflareEmailMessage, SendEmailBinding } from "../app/lib/server/cloudflare-email";
+import { PermanentEmailError, recordingEmailTransport } from "../app/lib/server/email";
+import { emailErrorCode } from "../app/lib/server/email-status";
 import { emailInviteDeliverer, quotedEmailName } from "../app/lib/server/invite-email";
 import type { InviteDelivery } from "../app/lib/server/invite-delivery";
-import { resendEmailTransport, TransientEmailError } from "../runtime/resend-email";
 
 const message = {
   to: "coach@example.test",
@@ -13,85 +14,66 @@ const message = {
   idempotencyKey: "sign-in:email_sign_in_1",
 };
 
-function respondingWith(status: number, body = "{}") {
-  const requests: { url: string; init: RequestInit | undefined }[] = [];
-  const fetcher = ((url: string, init?: RequestInit) => {
-    requests.push({ url, init });
-    return Promise.resolve(new Response(body, { status }));
-  }) as typeof fetch;
-  return { fetcher, requests };
+function recordingBinding(failure?: unknown) {
+  const sent: CloudflareEmailMessage[] = [];
+  const binding: SendEmailBinding = {
+    send(value) {
+      sent.push(value);
+      return failure === undefined
+        ? Promise.resolve({ messageId: `message_${sent.length}` })
+        : Promise.reject(failure);
+    },
+  };
+  return { binding, sent };
 }
 
-describe("Resend email transport", () => {
-  it("posts one message with the idempotency key and the configured sender", async () => {
-    const { fetcher, requests } = respondingWith(200, '{"id":"email_1"}');
-    const transport = resendEmailTransport({
-      apiKey: "re_fixture",
-      from: "Snackday <team@mail.snackduty.test>",
-      fetch: fetcher,
-    });
+describe("Cloudflare email transport", () => {
+  it("sends one structured message from the configured sender", async () => {
+    const { binding, sent } = recordingBinding();
+    const transport = cloudflareEmailTransport({ binding, from: "team@mail.snackduty.test" });
 
     await transport.send(message);
 
-    expect(requests).toHaveLength(1);
-    expect(requests[0]?.url).toBe("https://api.resend.com/emails");
-    expect(requests[0]?.init?.headers).toMatchObject({
-      Authorization: "Bearer re_fixture",
-      "Idempotency-Key": "sign-in:email_sign_in_1",
-    });
-    expect(JSON.parse(String(requests[0]?.init?.body))).toEqual({
-      from: "Snackday <team@mail.snackduty.test>",
-      to: ["coach@example.test"],
-      subject: "Subject",
-      text: message.text,
-    });
+    expect(sent).toEqual([
+      {
+        to: "coach@example.test",
+        from: "team@mail.snackduty.test",
+        subject: "Subject",
+        text: message.text,
+      },
+    ]);
   });
 
-  it("sends a reply address as reply_to only when the message has one", async () => {
-    const { fetcher, requests } = respondingWith(200, '{"id":"email_2"}');
-    const transport = resendEmailTransport({ apiKey: "k", from: "a@b.test", fetch: fetcher });
+  it("passes a reply address as replyTo only when the message has one", async () => {
+    const { binding, sent } = recordingBinding();
+    const transport = cloudflareEmailTransport({ binding, from: "a@b.test" });
 
     await transport.send({ ...message, replyTo: "parent@example.test" });
 
-    expect(JSON.parse(String(requests[0]?.init?.body))).toEqual({
-      from: "a@b.test",
-      to: ["coach@example.test"],
-      subject: "Subject",
-      text: message.text,
-      reply_to: "parent@example.test",
-    });
+    expect(sent[0]?.replyTo).toBe("parent@example.test");
   });
 
-  it("marks a request the provider will always reject as permanent", async () => {
-    const { fetcher } = respondingWith(422, '{"message":"coach@example.test is invalid"}');
-    const transport = resendEmailTransport({
-      apiKey: "re_fixture",
-      from: "a@b.test",
-      fetch: fetcher,
+  it("lets a service error keep its code so only the code is stored", async () => {
+    const serviceError = Object.assign(new Error("coach@example.test is not allowed"), {
+      code: "E_RECIPIENT_NOT_ALLOWED",
     });
+    const { binding } = recordingBinding(serviceError);
+    const transport = cloudflareEmailTransport({ binding, from: "a@b.test" });
 
     const failure = await transport.send(message).catch((error: unknown) => error);
 
-    expect(isPermanentFailure(failure)).toBe(true);
-    expect(String(failure)).not.toContain("coach@example.test");
+    expect(emailErrorCode(failure)).toBe("E_RECIPIENT_NOT_ALLOWED");
   });
 
-  it("leaves rate limits, outages and network errors retryable", async () => {
-    for (const status of [401, 429, 500, 503]) {
-      const { fetcher } = respondingWith(status);
-      const transport = resendEmailTransport({ apiKey: "k", from: "a@b.test", fetch: fetcher });
-      const failure = await transport.send(message).catch((error: unknown) => error);
-      expect(failure).toBeInstanceOf(TransientEmailError);
-      expect(isPermanentFailure(failure)).toBe(false);
-    }
-
-    const offline = resendEmailTransport({
-      apiKey: "k",
-      from: "a@b.test",
-      fetch: (() => Promise.reject(new Error("socket hang up"))) as unknown as typeof fetch,
-    });
-    const failure = await offline.send(message).catch((error: unknown) => error);
-    expect(failure).toBeInstanceOf(TransientEmailError);
+  it("names a bad argument TypeError and never stores message text", () => {
+    expect(emailErrorCode(new TypeError("to: coach@example.test"))).toBe("TypeError");
+    expect(emailErrorCode(new Error("coach@example.test"))).toBe("Error");
+    expect(emailErrorCode(Object.assign(new Error("x"), { code: "coach@example.test" }))).toBe(
+      "Error",
+    );
+    expect(emailErrorCode(Object.assign(new Error("x"), { code: 500 }))).toBe("Error");
+    expect(emailErrorCode("E_RATE_LIMIT_EXCEEDED")).toBe("Error");
+    expect(emailErrorCode(new PermanentEmailError("no address"))).toBe("EMAIL_PERMANENT_FAILURE");
   });
 });
 
@@ -137,7 +119,7 @@ describe("email invite deliverer", () => {
     expect(quotedEmailName("x".repeat(200))).toHaveLength(82);
   });
 
-  it("fails permanently when the recipient has no verified address", async () => {
+  it("fails with a stored code when the recipient has no verified address", async () => {
     const deliverer = emailInviteDeliverer({
       transport: recordingEmailTransport(),
       publicBaseUrl: new URL("https://staging.snackduty.test"),
@@ -146,6 +128,6 @@ describe("email invite deliverer", () => {
 
     const failure = await deliverer.deliver(delivery).catch((error: unknown) => error);
 
-    expect(isPermanentFailure(failure)).toBe(true);
+    expect(emailErrorCode(failure)).toBe("EMAIL_PERMANENT_FAILURE");
   });
 });
