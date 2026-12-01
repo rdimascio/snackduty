@@ -487,6 +487,13 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
     expect(added.map((response) => response.body)).toContainEqual(
       JSON.stringify({ error: "participant already rostered" }),
     );
+    expect(
+      await runtime.sql
+        .prepare(
+          "SELECT COUNT(*)::integer AS count FROM people WHERE display_name = ? AND NOT EXISTS (SELECT 1 FROM accounts WHERE accounts.person_id = people.id)",
+        )
+        .get([child.displayName]),
+    ).toEqual({ count: 1 });
     const winner = added.find((response) => response.status === 201);
     const { participant } = z
       .object({ participant: z.object({ participantId: z.string() }) })

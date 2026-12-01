@@ -302,27 +302,3 @@ export function isDeadlock(error: unknown): boolean {
       (link as { code?: unknown }).code === POSTGRES_DEADLOCK_DETECTED,
   );
 }
-
-/**
- * Run a roster write transaction behind the name-key indexes. When a
- * concurrent write won an index, the transaction runs again up to `retries`
- * times, so its own JS duplicate check sees the winner and gives the answer a
- * sequential request gets. A conflict that is still there after that becomes
- * `conflict`, never a 500. With `deadlocks`, a Postgres deadlock abort (two
- * writes that each wait on the other's key) is treated the same way.
- */
-export async function withRosterNameKeyBackstop<T, C>(
-  run: () => Promise<T>,
-  options: { readonly retries: number; readonly conflict: C; readonly deadlocks?: boolean },
-): Promise<T | C> {
-  const isRace = (error: unknown) =>
-    isRosterNameKeyConflict(error) || (options.deadlocks === true && isDeadlock(error));
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await run();
-    } catch (error) {
-      if (!isRace(error)) throw error;
-      if (attempt >= options.retries) return options.conflict;
-    }
-  }
-}

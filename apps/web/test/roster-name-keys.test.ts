@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 
 import { installSessionSchema } from "@lesto/auth";
-import type { Db, SqlDatabase } from "@lesto/db";
+import type { SqlDatabase } from "@lesto/db";
 import { createApp } from "@lesto/kernel";
 import { Migrator } from "@lesto/migrate";
 import { openSqlite } from "@lesto/runtime";
@@ -19,7 +19,7 @@ import {
   isRosterNameKeyConflict,
   ROSTER_NAME_KEY_CONFLICT,
   RosterNameKeyConflictError,
-  withRosterNameKeyBackstop,
+  isDeadlock,
 } from "../app/lib/server/roster-name-keys";
 
 const handles: (() => void)[] = [];
@@ -370,37 +370,12 @@ describe("the roster name key indexes", () => {
   });
 });
 
-/**
- * A Db whose next transactions run `before[n]` first, outside the transaction.
- * It stands in for a concurrent writer: what it commits is invisible to the
- * route's JS check on the first attempt only when the test makes it so.
- */
-function scriptedDb(db: Db, sql: SqlDatabase) {
-  const before: (string | undefined)[] = [];
-  const transaction = async <T>(run: (tx: Db) => Promise<T>): Promise<T> => {
-    const statement = before.shift();
-    if (statement !== undefined) await sql.exec(statement);
-    return db.transaction(run);
-  };
-  const proxied = new Proxy(db, {
-    get(target, property) {
-      if (property === "transaction") return transaction;
-      const value: unknown = Reflect.get(target, property, target);
-      return typeof value === "function"
-        ? (value as (...args: unknown[]) => unknown).bind(target)
-        : value;
-    },
-  });
-  return { db: proxied, before };
-}
-
 async function rosterApp() {
   const sql = await openDatabase();
-  const { db: realDb, sessions } = await identityServices(sql, { mode: "development" });
-  const scripted = scriptedDb(realDb, sql);
+  const { db, sessions } = await identityServices(sql, { mode: "development" });
   const { config } = createApplication({
     sql,
-    db: scripted.db,
+    db,
     sessions,
     clock: Date.now,
     mode: "development",
@@ -428,7 +403,7 @@ async function rosterApp() {
   const seasonId = (JSON.parse(String(season.body)) as { season: { id: string } }).season.id;
   const seasonPath = `/api/teams/${teamId}/seasons/${seasonId}`;
 
-  return { sql, post, seasonPath, before: scripted.before };
+  return { sql, post, seasonPath };
 }
 
 function body(response: { body: unknown }): unknown {
@@ -547,40 +522,13 @@ describe("roster writes keep the stored keys", () => {
   });
 });
 
-describe("the import backstop", () => {
+describe("the import's deadlock check", () => {
   const deadlock = Object.assign(new Error("deadlock detected"), { code: "40P01" });
 
-  it("runs an import again after a Postgres deadlock abort", async () => {
-    let attempts = 0;
-    const outcome = await withRosterNameKeyBackstop(
-      () => {
-        attempts += 1;
-        return attempts === 1 ? Promise.reject(deadlock) : Promise.resolve("committed");
-      },
-      { retries: 1, conflict: "conflict", deadlocks: true },
-    );
-
-    expect(outcome).toBe("committed");
-    expect(attempts).toBe(2);
-  });
-
-  it("answers the conflict value when the deadlock repeats", async () => {
-    await expect(
-      withRosterNameKeyBackstop(() => Promise.reject(new Error("wrapped", { cause: deadlock })), {
-        retries: 1,
-        conflict: "conflict",
-        deadlocks: true,
-      }),
-    ).resolves.toBe("conflict");
-  });
-
-  it("rethrows a deadlock where the caller did not ask for it", async () => {
-    await expect(
-      withRosterNameKeyBackstop(() => Promise.reject(deadlock), {
-        retries: 0,
-        conflict: "duplicate",
-      }),
-    ).rejects.toBe(deadlock);
+  it("finds a Postgres deadlock abort at any depth of the error chain", () => {
+    expect(isDeadlock(deadlock)).toBe(true);
+    expect(isDeadlock(new Error("wrapped", { cause: deadlock }))).toBe(true);
+    expect(isDeadlock(new Error("UNIQUE constraint failed"))).toBe(false);
   });
 });
 
@@ -627,13 +575,18 @@ describe("a write the JS check misses still meets the index", () => {
     ).toHaveLength(1);
   });
 
-  it("gives an import that lost a race the duplicate_in_roster verdict", async () => {
+  it("gives a preview and an import the duplicate_in_roster verdict for a child whose participant row is hidden", async () => {
     const context = await rosterApp();
     const participantId = await addRiley(context);
-    context.before.push(
-      `UPDATE participants SET status = 'hidden_from_check' WHERE id = '${participantId}'`,
-      `UPDATE participants SET status = 'active' WHERE id = '${participantId}'`,
-    );
+    await context.sql
+      .prepare("UPDATE participants SET status = 'hidden_from_check' WHERE id = ?")
+      .run([participantId]);
+
+    const preview = await context.post(`${context.seasonPath}/roster/import/preview`, {
+      csv: `child_name,birth_date\n${riley.displayName},${riley.birthDate}\n`,
+    });
+    expect(preview.status).toBe(200);
+    expect(body(preview)).toMatchObject({ summary: { valid: 0, duplicateInRoster: 1 } });
 
     const imported = await context.post(`${context.seasonPath}/roster/import`, {
       rows: [{ ...riley, guardians: [] }],
@@ -644,25 +597,6 @@ describe("a write the JS check misses still meets the index", () => {
       summary: { requested: 1, created: 0, skipped: 1 },
       rows: [{ index: 0, outcome: "duplicate_in_roster" }],
     });
-    expect(context.before).toEqual([]);
-    expect(
-      await rows(context.sql, "SELECT id FROM memberships WHERE member_kind = 'participant'"),
-    ).toHaveLength(1);
-  });
-
-  it("answers a coded 409 when the import still conflicts after its retry", async () => {
-    const context = await rosterApp();
-    const participantId = await addRiley(context);
-    await context.sql
-      .prepare("UPDATE participants SET status = 'hidden_from_check' WHERE id = ?")
-      .run([participantId]);
-
-    const imported = await context.post(`${context.seasonPath}/roster/import`, {
-      rows: [{ ...riley, guardians: [] }],
-    });
-
-    expect(imported.status).toBe(409);
-    expect(body(imported)).toMatchObject({ code: "roster_changed" });
     expect(
       await rows(context.sql, "SELECT id FROM memberships WHERE member_kind = 'participant'"),
     ).toHaveLength(1);

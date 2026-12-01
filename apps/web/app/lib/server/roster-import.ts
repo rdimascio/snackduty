@@ -1,7 +1,7 @@
 /**
  * Bulk roster entry from a CSV, as PREVIEW-then-COMMIT.
  *
- * Two endpoints, both owner/manage-authorized through `manageableActiveTeam`
+ * Two endpoints, both owner/manage-authorized through `manageableSeason`
  * (so a read-only adult member is hidden behind the same 404 a stranger gets):
  *
  *   POST /api/teams/:teamId/seasons/:seasonId/roster/import/preview
@@ -12,19 +12,19 @@
  *
  *   POST /api/teams/:teamId/seasons/:seasonId/roster/import
  *     Body `{ rows: ImportRow[] }` — the rows the preview returned. Creates the
- *     children and their guardians in ONE transaction.
+ *     children and their guardians in ONE guarded batch: all of them, or none.
  *
  * IDEMPOTENCE, stated plainly: the commit holds no server-side draft and issues
- * no ticket. It re-derives every child's identity key (people-identity.ts)
- * inside its transaction, against BOTH the season's existing roster and the rows
- * already processed in this same request, and SKIPS any row that matches. A
- * double-submit therefore finds, on its second pass, that every child it created
- * on the first pass is already rostered — so it creates nothing and answers 200
- * with `created: 0` instead of 201. No second roster and no token to expire:
- * the duplicate rule the manager already reviewed in the preview is the same
- * rule that makes a replay a no-op. The stored child key and its UNIQUE index
- * (roster-name-keys.ts) are only the backstop: when a concurrent write wins it,
- * the commit runs again and this same check gives the verdict.
+ * no ticket. It reads the season's stored child keys (people-identity.ts) and
+ * checks every row against BOTH those keys and the rows already processed in
+ * this same request, and SKIPS any row that matches. A double-submit therefore
+ * finds, on its second pass, that every child it created on the first pass is
+ * already rostered — so it creates nothing and answers 200 with `created: 0`
+ * instead of 201. No second roster and no token to expire: the duplicate rule
+ * the manager already reviewed in the preview is the same rule that makes a
+ * replay a no-op. The child key's UNIQUE index (roster-name-keys.ts) is what
+ * stops a concurrent write: when one wins it, the batch writes nothing, the
+ * commit reads again, and this same check gives the verdict.
  *
  * PRIVACY: a CSV cell may hold a child's name or birth date, so no refusal from
  * this module ever quotes one. Every file-level and row-level problem is
@@ -35,30 +35,35 @@
  */
 
 import type { Clock, SessionService as Sessions } from "./application-contracts";
-import { and, eq } from "@lesto/db";
-import type { Db } from "@lesto/db";
+import type { Db, InferRow } from "@lesto/db";
 import type { Context, Lesto } from "@lesto/web";
 import { guardianRelationshipSchema } from "@snackday/domain";
 import { z } from "zod";
 
+import { proofGuard, runGuardedBatch } from "./authorization";
+import { chunkedInsert } from "./chunked-insert";
 import { isBlankRecord, parseCsv } from "./csv";
 import type { CsvRecord } from "./csv";
-import { authenticatedAdult } from "./identity";
-import { childIdentityKey } from "./people-identity";
+import { guardedOrChanged, retryGuardedWrite } from "./guarded-retry";
+import { authenticatedAdult, people } from "./identity";
+import { guardianIdentityKey, storedChildIdentityKey } from "./people-identity";
 import {
+  activeSeasonChildKeys,
   addParticipantInputSchema,
-  attachGuardianEdge,
   attachGuardianInputSchema,
-  createRosteredParticipant,
   DEFAULT_GUARDIAN_PERMISSIONS,
-  hasDuplicateActiveGuardian,
+  guardianRelationships as guardianRelationshipsTable,
+  manageableSeason,
+  memberships,
+  participants,
+  placeholderGuardianRows,
   projectGuardian,
   projectParticipant,
-  seasonChildIdentityKeys,
+  rosteredChildRows,
+  rosterRowVanished,
 } from "./roster";
-import { withRosterNameKeyBackstop } from "./roster-name-keys";
-import { manageableActiveTeam, requestTeamScope, seasons } from "./teams";
-import type { TeamScope } from "./teams";
+import { isDeadlock, isRosterNameKeyConflict } from "./roster-name-keys";
+import { requestTeamScope } from "./teams";
 
 /** How many guardian slots one CSV row may carry. */
 export const MAX_GUARDIANS_PER_ROW = 4;
@@ -73,6 +78,7 @@ const teamNotFound = { error: "team not found" } as const;
  * committed rows and gives the normal verdicts.
  */
 const IMPORT_RACE_RETRIES = 2;
+const IMPORT_ATTEMPTS = 1 + IMPORT_RACE_RETRIES;
 const rosterChangedDuringImport = {
   error: "The roster changed during this import. Preview the file again.",
   code: "roster_changed",
@@ -373,10 +379,14 @@ type PreviewResult =
 
 /**
  * The whole read-only half: text in, verdicts out, no database access except the
- * set of children already on the roster (which the caller supplies, having
- * already authorized the team and season).
+ * stored child keys already on the roster (`activeSeasonChildKeys`, which the
+ * caller supplies, having already authorized the team and season). The commit
+ * judges each row by the same stored key.
  */
-export function previewImport(csv: string, existingKeys: ReadonlySet<string>): PreviewResult {
+export async function previewImport(
+  csv: string,
+  existingKeys: ReadonlySet<string>,
+): Promise<PreviewResult> {
   const parsed = parseCsv(csv);
   if (!parsed.ok) {
     return {
@@ -416,12 +426,15 @@ export function previewImport(csv: string, existingKeys: ReadonlySet<string>): P
     };
   }
 
+  const readRows = dataRecords.map((record) => readRow(record, mapped.mapping));
+  const keys = await Promise.all(
+    readRows.map((read) => (read.row === undefined ? undefined : storedChildIdentityKey(read.row))),
+  );
   const firstLineByKey = new Map<string, number>();
-  const rows = dataRecords.map((record): PreviewRow => {
-    const read = readRow(record, mapped.mapping);
-    if (read.row === undefined) return read;
+  const rows = readRows.map((read, index): PreviewRow => {
+    const key = keys[index];
+    if (key === undefined) return read;
 
-    const key = childIdentityKey(read.row);
     const firstLine = firstLineByKey.get(key);
     if (firstLine !== undefined) {
       return { ...read, verdict: "duplicate_in_file", duplicateOfLine: firstLine };
@@ -453,24 +466,6 @@ export function previewImport(csv: string, existingKeys: ReadonlySet<string>): P
 // Endpoints
 // ---------------------------------------------------------------------------
 
-/** The team+season this import targets, or undefined — the 404-hiding seam. */
-async function manageableSeason(
-  tx: Db,
-  c: TeamScope & { readonly seasonId: string },
-  personId: string,
-) {
-  const team = await manageableActiveTeam(tx, c, personId);
-  if (team === undefined) return undefined;
-
-  const season = await tx
-    .select()
-    .from(seasons)
-    .where(and(eq(seasons.id, c.seasonId), eq(seasons.teamId, team.id)))
-    .get();
-
-  return season === undefined ? undefined : { team, season };
-}
-
 async function previewRosterImport(
   c: Context<"/api/teams/:teamId/seasons/:seasonId/roster/import/preview">,
   db: Db,
@@ -487,8 +482,8 @@ async function previewRosterImport(
   );
   if (target === undefined) return c.json(teamNotFound, 404);
 
-  const existingKeys = await seasonChildIdentityKeys(db, target.team.id, target.season.id);
-  const result = previewImport(input.csv, existingKeys);
+  const existingKeys = await activeSeasonChildKeys(db, target.season.id);
+  const result = await previewImport(input.csv, existingKeys);
 
   return result.ok ? c.json(result.preview) : c.json(result.rejection, 422);
 }
@@ -500,6 +495,98 @@ interface CommitRow {
   readonly outcome: CommitOutcome;
   readonly participant?: ReturnType<typeof projectParticipant>;
   readonly guardians?: readonly ReturnType<typeof projectGuardian>[];
+}
+
+/** The rows one commit writes and the answer it gives, all decided before the batch. */
+interface ImportPlan {
+  readonly results: readonly CommitRow[];
+  readonly people: readonly InferRow<typeof people>[];
+  readonly participants: readonly InferRow<typeof participants>[];
+  readonly memberships: readonly InferRow<typeof memberships>[];
+  readonly guardianRelationships: readonly InferRow<typeof guardianRelationshipsTable>[];
+}
+
+/**
+ * Decide every row of one commit in JS: a row whose stored child key repeats an
+ * earlier row is `duplicate_in_payload`, one whose key an active membership of
+ * the season already holds is `duplicate_in_roster`, and every other row is
+ * built with its guardians, each named guardian and relationship once.
+ */
+async function planImport(
+  target: { readonly teamId: string; readonly seasonId: string },
+  rows: readonly ImportRow[],
+  childKeys: readonly string[],
+  rostered: ReadonlySet<string>,
+  now: string,
+): Promise<ImportPlan> {
+  const seen = new Set<string>();
+  const plan = {
+    results: [] as CommitRow[],
+    people: [] as InferRow<typeof people>[],
+    participants: [] as InferRow<typeof participants>[],
+    memberships: [] as InferRow<typeof memberships>[],
+    guardianRelationships: [] as InferRow<typeof guardianRelationshipsTable>[],
+  };
+
+  for (const [index, row] of rows.entries()) {
+    const key = childKeys[index];
+    if (key === undefined) throw new Error("Every import row needs its stored child key.");
+    if (seen.has(key)) {
+      plan.results.push({ index, outcome: "duplicate_in_payload" });
+      continue;
+    }
+    seen.add(key);
+    if (rostered.has(key)) {
+      plan.results.push({ index, outcome: "duplicate_in_roster" });
+      continue;
+    }
+
+    const child = rosteredChildRows(target, row, key, now);
+    plan.people.push(child.person);
+    plan.participants.push(child.participant);
+    plan.memberships.push(child.membership);
+
+    const namedGuardians = new Set<string>();
+    const guardians = [];
+    for (const guardian of row.guardians) {
+      const guardianKey = guardianIdentityKey(guardian);
+      if (namedGuardians.has(guardianKey)) continue;
+      namedGuardians.add(guardianKey);
+
+      const attached = await placeholderGuardianRows(
+        child.participant.id,
+        { ...guardian, permissions: DEFAULT_GUARDIAN_PERMISSIONS },
+        now,
+      );
+      plan.people.push(attached.person);
+      plan.guardianRelationships.push(attached.edge);
+      guardians.push(projectGuardian(attached.edge, attached.person));
+    }
+
+    plan.results.push({
+      index,
+      outcome: "created",
+      participant: projectParticipant(child.participant, child.person),
+      guardians,
+    });
+  }
+
+  return plan;
+}
+
+/** Every insert of one commit, parents first, each statement within D1's bound parameter limit. */
+function importInserts(plan: ImportPlan) {
+  return [
+    ...chunkedInsert(people, plan.people),
+    ...chunkedInsert(participants, plan.participants),
+    ...chunkedInsert(memberships, plan.memberships),
+    ...chunkedInsert(guardianRelationshipsTable, plan.guardianRelationships),
+  ];
+}
+
+/** Whether `error` is an import losing a name key race, or a Postgres deadlock between two imports. */
+function lostImportRace(error: unknown): boolean {
+  return isRosterNameKeyConflict(error) || isDeadlock(error);
 }
 
 async function commitRosterImport(
@@ -530,74 +617,45 @@ async function commitRosterImport(
   }
   const rows = parsedRows.flatMap((parsed) => (parsed.success ? [parsed.data] : []));
 
-  const scope = await requestTeamScope(db, c, c.param("teamId"));
-  const outcome = await withRosterNameKeyBackstop(
-    () =>
-      db.transaction(async (tx) => {
-        const target = await manageableSeason(
-          tx,
-          { ...scope, seasonId: c.param("seasonId") },
-          identity.person.id,
-        );
-        if (target === undefined) return null;
+  const scope = {
+    ...(await requestTeamScope(db, c, c.param("teamId"))),
+    seasonId: c.param("seasonId"),
+  };
+  const childKeys = await Promise.all(rows.map((row) => storedChildIdentityKey(row)));
+  let lostRace = false;
+  const result = await retryGuardedWrite(
+    identity,
+    () => authenticatedAdult(db, sessions, c.header("cookie")),
+    async (actor) => {
+      lostRace = false;
+      const target = await manageableSeason(db, scope, actor.person.id);
+      if (target === undefined) return null;
 
-        // Re-derived INSIDE the transaction, so a replay sees what the first pass
-        // wrote and a concurrent single-add is honored too.
-        const keys = await seasonChildIdentityKeys(tx, target.team.id, target.season.id);
-        const seen = new Set<string>();
-        const now = new Date(clock()).toISOString();
-        const results: CommitRow[] = [];
-
-        for (const [index, row] of rows.entries()) {
-          const key = childIdentityKey(row);
-          if (seen.has(key)) {
-            results.push({ index, outcome: "duplicate_in_payload" });
-            continue;
-          }
-          seen.add(key);
-          if (keys.has(key)) {
-            results.push({ index, outcome: "duplicate_in_roster" });
-            continue;
-          }
-
-          const { row: participantRow, person } = await createRosteredParticipant(
-            tx,
-            { teamId: target.team.id, seasonId: target.season.id },
-            row,
-            now,
-          );
-          keys.add(key);
-
-          const guardians = [];
-          for (const guardian of row.guardians) {
-            // The SAME invariant the single-add path enforces, so a row that names
-            // one guardian twice attaches them once instead of conflicting.
-            if (await hasDuplicateActiveGuardian(tx, participantRow.id, guardian)) continue;
-
-            const attached = await attachGuardianEdge(
-              tx,
-              participantRow.id,
-              { ...guardian, permissions: DEFAULT_GUARDIAN_PERMISSIONS },
-              now,
-            );
-            guardians.push(projectGuardian(attached.edge, attached.person));
-          }
-
-          results.push({
-            index,
-            outcome: "created",
-            participant: projectParticipant(participantRow, person),
-            guardians,
-          });
-        }
-
-        return results;
-      }),
-    { retries: IMPORT_RACE_RETRIES, conflict: "conflict" as const, deadlocks: true },
+      const plan = await planImport(
+        { teamId: target.team.id, seasonId: target.season.id },
+        rows,
+        childKeys,
+        await activeSeasonChildKeys(db, target.season.id),
+        new Date(clock()).toISOString(),
+      );
+      const changed = await guardedOrChanged(
+        () => runGuardedBatch(db, proofGuard(...target.proofs), importInserts(plan)),
+        (error) => {
+          lostRace = lostImportRace(error);
+          return lostRace || rosterRowVanished(error);
+        },
+      );
+      return changed ?? plan.results;
+    },
+    IMPORT_ATTEMPTS,
   );
 
+  if (!result.done) {
+    if (result.kind === "unauthenticated") return c.json(unauthorized, 401);
+    return lostRace ? c.json(rosterChangedDuringImport, 409) : c.json(teamNotFound, 404);
+  }
+  const outcome = result.value;
   if (outcome === null) return c.json(teamNotFound, 404);
-  if (outcome === "conflict") return c.json(rosterChangedDuringImport, 409);
 
   const created = outcome.filter((row) => row.outcome === "created").length;
 

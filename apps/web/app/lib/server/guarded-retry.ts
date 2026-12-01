@@ -13,15 +13,17 @@ export type GuardedRetryOutcome<T> =
 
 /**
  * Run `attempt` for `first`, and when its guarded batch reports changed
- * evidence, authenticate again and run it once more on fresh reads.
+ * evidence, authenticate again and run it on fresh reads, up to `attempts`
+ * runs in all.
  */
 export async function retryGuardedWrite<T>(
   first: AdultIdentity,
   reauthenticate: () => Promise<AdultIdentity | undefined>,
   attempt: (identity: AdultIdentity) => Promise<T | typeof EVIDENCE_CHANGED>,
+  attempts: number = GUARDED_WRITE_ATTEMPTS,
 ): Promise<GuardedRetryOutcome<T>> {
   let identity: AdultIdentity | undefined = first;
-  for (let round = 0; round < GUARDED_WRITE_ATTEMPTS; round += 1) {
+  for (let round = 0; round < attempts; round += 1) {
     if (round > 0) identity = await reauthenticate();
     if (identity === undefined) return { done: false, kind: "unauthenticated" };
     const outcome = await attempt(identity);

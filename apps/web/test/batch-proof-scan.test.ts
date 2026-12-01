@@ -33,8 +33,8 @@ const REMAINING_TRANSACTIONS: Readonly<Record<string, number>> = {
   "lib/server/erasure.ts": 2,
   "lib/server/invitation-outbox.ts": 1,
   "lib/server/invitations.ts": 0,
-  "lib/server/roster-import.ts": 1,
-  "lib/server/roster.ts": 2,
+  "lib/server/roster-import.ts": 0,
+  "lib/server/roster.ts": 0,
 };
 
 async function appWriteSites(): Promise<WriteSite[]> {

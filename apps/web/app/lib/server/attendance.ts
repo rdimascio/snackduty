@@ -28,6 +28,7 @@ import {
 } from "@snackday/domain";
 import { z } from "zod";
 
+import { readInChunks } from "./chunked-read";
 import { activeApplicationActor } from "./coordination-actor";
 import { requestOrganizationId } from "../../tenant/tenant";
 import type {
@@ -150,19 +151,10 @@ async function participantNames(
   tx: Db,
   participantRows: readonly { id: string; personId: string }[],
 ) {
-  const personRows =
-    participantRows.length === 0
-      ? []
-      : await tx
-          .select()
-          .from(people)
-          .where(
-            inList(
-              people.id,
-              participantRows.map((row) => row.personId),
-            ),
-          )
-          .all();
+  const personRows = await readInChunks(
+    participantRows.map((row) => row.personId),
+    (chunk) => tx.select().from(people).where(inList(people.id, chunk)).all(),
+  );
   const peopleById = new Map(personRows.map((person) => [person.id, person] as const));
   return new Map(
     participantRows.map((participant) => [
@@ -337,14 +329,13 @@ export function createAttendanceOperations(
           ),
         ),
       ];
-      const rosterParticipants =
-        rosterIds.length === 0
-          ? []
-          : await db
-              .select()
-              .from(participants)
-              .where(and(inList(participants.id, rosterIds), eq(participants.status, "active")))
-              .all();
+      const rosterParticipants = await readInChunks(rosterIds, (chunk) =>
+        db
+          .select()
+          .from(participants)
+          .where(and(inList(participants.id, chunk), eq(participants.status, "active")))
+          .all(),
+      );
       const manageableParticipants = [];
       for (const participant of rosterParticipants) {
         if (
