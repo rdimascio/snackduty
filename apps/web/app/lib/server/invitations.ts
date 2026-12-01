@@ -1,6 +1,6 @@
 import type { SessionService as Sessions } from "./application-contracts";
 import { and, createTableSql, defineTable, dropTableSql, eq, gt, text } from "@lesto/db";
-import type { Db } from "@lesto/db";
+import type { BatchQuery, Db } from "@lesto/db";
 import type { MigrationEntry } from "@lesto/migrate";
 import type { Context, Lesto } from "@lesto/web";
 import {
@@ -12,12 +12,25 @@ import {
 import type { RecipientBinding } from "@snackday/domain";
 import { z } from "zod";
 
+import {
+  abortUnless,
+  EvidenceChangedError,
+  isBatchGuardAbort,
+  proofGuard,
+  runGuardedBatch,
+} from "./authorization";
+import type { SqlGuard } from "./authorization";
 import { generateBearerToken, hashBearerToken } from "./bearer-tokens";
 import { verifiedRecipientEmails } from "./authentication";
 import { accounts, authenticatedAdult, people } from "./identity";
 import type { AdultIdentity } from "./identity";
 import type { InvitedRole, InviteDeliverer } from "./invite-delivery";
-import { invitationSendLimitReached } from "./invitation-outbox";
+import {
+  INVITATION_SENDS_PER_PERSON_PER_WINDOW,
+  INVITATION_SENDS_PER_TEAM_PER_WINDOW,
+  invitationSendLimitReached,
+  invitationSendWindowStart,
+} from "./invitation-outbox";
 import type { InvitationOutbox } from "./invitation-outbox";
 import {
   DEFAULT_GUARDIAN_PERMISSIONS,
@@ -33,6 +46,7 @@ import {
   projectTeam,
   requestTeamScope,
   roleOutranks,
+  teamAccess,
   teams,
 } from "./teams";
 import { organizationLinkOrigin, requestOrganizationId } from "../../tenant/tenant";
@@ -90,7 +104,21 @@ export const invitations = defineTable("invitations", {
   replacesGuardianRelationshipId: text("replaces_guardian_relationship_id").references(
     () => guardianRelationships.id,
   ),
+  acceptAttemptId: text("accept_attempt_id"),
 });
+
+/** Each accept attempt writes its own id into the invitation it claims, so its batch can tell it won. */
+export const addInvitationAcceptMarkers: MigrationEntry = {
+  version: "025_add_invitation_accept_markers",
+  migration: {
+    up: async (schema) => {
+      await schema.execute("ALTER TABLE invitations ADD COLUMN accept_attempt_id TEXT");
+    },
+    down: async (schema) => {
+      await schema.execute("ALTER TABLE invitations DROP COLUMN accept_attempt_id");
+    },
+  },
+};
 
 // The `adult_memberships` table itself lives in teams.ts beside the
 // `teamAccess` seam that reads it; acceptance below writes it, and this
@@ -244,6 +272,7 @@ interface InvitationRow {
   recipientEmail: string | null;
   recipientPersonId: string | null;
   replacesGuardianRelationshipId: string | null;
+  acceptAttemptId: string | null;
 }
 
 /**
@@ -440,16 +469,247 @@ function deliveryFor(
   };
 }
 
-// A database row lock serializes invitation decisions for one team across
-// independent PostgreSQL pools. The no-op write also works on SQLite, whose
-// transactions already serialize writers. Lock before reading invitation state
-// so acceptance, rotation, revocation, and duplicate creation see committed data.
-async function lockTeamInvitations(tx: Db, scope: TeamScope): Promise<void> {
-  await tx
+/**
+ * The first statement of every invitation batch. On PostgreSQL it takes the
+ * team row lock, so two invitation batches for one team run one after the
+ * other and each batch's later statements and guard read what the other
+ * committed. On D1 and SQLite a batch already runs alone, so it changes nothing.
+ */
+function lockTeamInvitations(db: Db, scope: TeamScope) {
+  return db
     .update(teams)
     .set({ id: scope.teamId })
-    .where(and(eq(teams.id, scope.teamId), eq(teams.organizationId, scope.organizationId)))
-    .run();
+    .where(and(eq(teams.id, scope.teamId), eq(teams.organizationId, scope.organizationId)));
+}
+
+const GUARDED_WRITE_ATTEMPTS = 2;
+const STATE_CHANGED = Symbol("invitation state changed");
+const PENDING = "pending";
+const ACCEPTED = "accepted";
+const REVOKED = "revoked";
+const ACTIVE = "active";
+
+function allOf(guards: readonly SqlGuard[]): SqlGuard {
+  return {
+    sql: guards.map((guard) => `(${guard.sql})`).join(" AND "),
+    params: guards.flatMap((guard) => guard.params),
+  };
+}
+
+function noOtherLivePendingLabel(row: InvitationRow, nowIso: string): SqlGuard {
+  return {
+    sql: "NOT EXISTS (SELECT 1 FROM invitations WHERE invitations.team_id = ? AND invitations.invitee_label = ? AND invitations.status = ? AND invitations.expires_at > ? AND invitations.id <> ?)",
+    params: [row.teamId, row.inviteeLabel, PENDING, nowIso, row.id],
+  };
+}
+
+function sendsWithinLimits(
+  scope: { readonly teamId: string; readonly personId: string },
+  nowMs: number,
+): SqlGuard[] {
+  const windowStart = invitationSendWindowStart(nowMs);
+  return [
+    {
+      sql: "(SELECT COUNT(*) FROM invitation_delivery_outbox INNER JOIN invitations ON invitation_delivery_outbox.invitation_id = invitations.id WHERE invitation_delivery_outbox.created_at > ? AND invitations.team_id = ?) <= ?",
+      params: [windowStart, scope.teamId, INVITATION_SENDS_PER_TEAM_PER_WINDOW],
+    },
+    {
+      sql: "(SELECT COUNT(*) FROM invitation_delivery_outbox WHERE invitation_delivery_outbox.created_at > ? AND invitation_delivery_outbox.queued_by_person_id = ?) <= ?",
+      params: [windowStart, scope.personId, INVITATION_SENDS_PER_PERSON_PER_WINDOW],
+    },
+  ];
+}
+
+function participantStillRostered(teamId: string, participantId: string): SqlGuard {
+  return {
+    sql: "EXISTS (SELECT 1 FROM participants WHERE participants.id = ? AND participants.status = ?) AND EXISTS (SELECT 1 FROM memberships WHERE memberships.team_id = ? AND memberships.member_participant_id = ? AND memberships.member_kind = ? AND memberships.status = ?)",
+    params: [participantId, ACTIVE, teamId, participantId, "participant", ACTIVE],
+  };
+}
+
+function recipientStillConfirmed(personId: string): SqlGuard {
+  return {
+    sql: "EXISTS (SELECT 1 FROM people WHERE people.id = ? AND people.status = ?) AND EXISTS (SELECT 1 FROM accounts WHERE accounts.person_id = ? AND accounts.status = ?)",
+    params: [personId, ACTIVE, personId, ACTIVE],
+  };
+}
+
+function replacementStillEligible(participantId: string, relationshipId: string): SqlGuard {
+  return {
+    sql: "EXISTS (SELECT 1 FROM guardian_relationships WHERE guardian_relationships.id = ? AND guardian_relationships.participant_id = ? AND guardian_relationships.status = ? AND NOT EXISTS (SELECT 1 FROM accounts WHERE accounts.person_id = guardian_relationships.guardian_person_id AND accounts.status = ?))",
+    params: [relationshipId, participantId, ACTIVE, ACTIVE],
+  };
+}
+
+function invitationHolds(
+  invitationId: string,
+  columns: {
+    readonly status: string;
+    readonly tokenHash?: string;
+    readonly acceptAttemptId?: string;
+  },
+): SqlGuard {
+  const tokenClause = columns.tokenHash === undefined ? [] : ["invitations.token_hash = ?"];
+  const attemptClause =
+    columns.acceptAttemptId === undefined ? [] : ["invitations.accept_attempt_id = ?"];
+  return {
+    sql: `EXISTS (SELECT 1 FROM invitations WHERE ${[
+      "invitations.id = ?",
+      "invitations.status = ?",
+      ...tokenClause,
+      ...attemptClause,
+    ].join(" AND ")})`,
+    params: [
+      invitationId,
+      columns.status,
+      ...(columns.tokenHash === undefined ? [] : [columns.tokenHash]),
+      ...(columns.acceptAttemptId === undefined ? [] : [columns.acceptAttemptId]),
+    ],
+  };
+}
+
+/** The invitation owner's team access, with the evidence proof its batch carries. */
+async function delegatingAccess(db: Db, scope: TeamScope, personId: string) {
+  const access = await teamAccess(db, scope, personId);
+  return access?.capabilities.delegate === true ? access : undefined;
+}
+
+/** Runs `write` with fresh reads until it lands, at most `GUARDED_WRITE_ATTEMPTS` times. */
+async function withGuardedRetry<T>(
+  write: () => Promise<T | typeof STATE_CHANGED>,
+): Promise<T | typeof STATE_CHANGED> {
+  for (let attempt = 0; attempt < GUARDED_WRITE_ATTEMPTS; attempt += 1) {
+    const outcome = await write();
+    if (outcome !== STATE_CHANGED) return outcome;
+  }
+  return STATE_CHANGED;
+}
+
+interface DeliveryRequest {
+  readonly db: Db;
+  readonly outbox: InvitationOutbox;
+  readonly identity: AdultIdentity;
+  readonly scope: TeamScope;
+  readonly token: string;
+  readonly tokenHash: string;
+  readonly linkOrigin: string | undefined;
+  readonly clock: () => number;
+}
+
+type CreateInput = z.infer<typeof createInvitationInputSchema>;
+
+/**
+ * Read the owner's access and the create checks, then write the invitation and
+ * its sealed delivery in one batch. The batch lands only while the owner's
+ * evidence and every checked state still hold.
+ */
+async function writeInvitationCreate(request: DeliveryRequest, input: CreateInput) {
+  const { db, identity, scope } = request;
+  const access = await delegatingAccess(db, scope, identity.person.id);
+  if (access === undefined) return null;
+  const team = access.team;
+
+  if (input.participantId !== undefined) {
+    const rostered = await teamParticipant(db, team.id, input.participantId);
+    if (rostered === undefined) return "no-participant" as const;
+  }
+  if (
+    input.recipientBinding.kind === "confirmed_person" &&
+    !(await confirmedRecipient(db, input.recipientBinding.personId))
+  ) {
+    return "invalid-recipient" as const;
+  }
+  if (
+    input.replacesGuardianRelationshipId !== undefined &&
+    input.participantId !== undefined &&
+    !(await replacementIsEligible(db, input.participantId, input.replacesGuardianRelationshipId))
+  ) {
+    return "invalid-replacement" as const;
+  }
+
+  const now = new Date(request.clock());
+  const nowIso = now.toISOString();
+  // LIVE pending only. Without the expiry predicate an invitation that had
+  // quietly aged out still blocked the label with a 409 — while its link was
+  // already dead everywhere else — so the owner could neither use the old
+  // invitation nor create a new one. `gt` here is the same boundary accept
+  // and `previewInvitation` apply (`expiresAt <= now` is dead).
+  const pending = await db
+    .select()
+    .from(invitations)
+    .where(
+      and(
+        eq(invitations.teamId, team.id),
+        eq(invitations.inviteeLabel, input.inviteeLabel),
+        eq(invitations.status, PENDING),
+        gt(invitations.expiresAt, nowIso),
+      ),
+    )
+    .get();
+  if (pending !== undefined) return "duplicate" as const;
+  const sender = { teamId: team.id, personId: identity.person.id };
+  if (await invitationSendLimitReached(db, sender, now.getTime())) {
+    return "limit" as const;
+  }
+
+  const row: InvitationRow = {
+    id: `invitation_${crypto.randomUUID()}`,
+    teamId: team.id,
+    invitedRole: input.invitedRole,
+    participantId: input.participantId ?? null,
+    relationship: input.relationship ?? null,
+    inviteeLabel: input.inviteeLabel,
+    tokenHash: request.tokenHash,
+    status: PENDING,
+    // The ACTUAL inviter — an owner-member's invitations record them, not
+    // the team creator.
+    createdByPersonId: identity.person.id,
+    acceptedByPersonId: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    expiresAt: new Date(now.getTime() + INVITATION_TTL_MS).toISOString(),
+    ...bindingColumns(input.recipientBinding),
+    replacesGuardianRelationshipId: input.replacesGuardianRelationshipId ?? null,
+    acceptAttemptId: null,
+  };
+  const sealed = await request.outbox.sealDelivery(db, {
+    invitationId: row.id,
+    tokenHash: request.tokenHash,
+    delivery: deliveryFor(
+      row,
+      team.name,
+      identity,
+      request.token,
+      input.recipientBinding,
+      request.linkOrigin,
+    ),
+    queuedByPersonId: identity.person.id,
+  });
+  const state: SqlGuard[] = [
+    noOtherLivePendingLabel(row, nowIso),
+    ...sendsWithinLimits(sender, now.getTime()),
+    ...(input.participantId === undefined
+      ? []
+      : [participantStillRostered(team.id, input.participantId)]),
+    ...(input.recipientBinding.kind === "confirmed_person"
+      ? [recipientStillConfirmed(input.recipientBinding.personId)]
+      : []),
+    ...(input.replacesGuardianRelationshipId === undefined || input.participantId === undefined
+      ? []
+      : [replacementStillEligible(input.participantId, input.replacesGuardianRelationshipId)]),
+  ];
+
+  try {
+    await runGuardedBatch(db, proofGuard(access.proof, state), [
+      lockTeamInvitations(db, scope),
+      db.insert(invitations).values(row),
+      sealed,
+    ]);
+  } catch (error) {
+    if (error instanceof EvidenceChangedError) return STATE_CHANGED;
+    throw error;
+  }
+  return { row };
 }
 
 async function createInvitation(
@@ -461,7 +721,8 @@ async function createInvitation(
 ) {
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
-  if (options.outbox === undefined) {
+  const outbox = options.outbox;
+  if (outbox === undefined) {
     return c.json(invitationDeliveryUnavailable, 503);
   }
 
@@ -470,116 +731,32 @@ async function createInvitation(
   const tokenHash = await hashInviteToken(token);
   const scope = await requestTeamScope(db, c, c.param("teamId"));
   const linkOrigin = await organizationLinkOrigin(db, scope.organizationId);
-  const outcome = await options.outbox.transaction(async (tx, sealDelivery) => {
-    await lockTeamInvitations(tx, scope);
-    const team = await ownedActiveTeam(tx, scope, identity.person.id);
-    if (team === undefined) return null;
+  const request: DeliveryRequest = {
+    db,
+    outbox,
+    identity,
+    scope,
+    token,
+    tokenHash,
+    linkOrigin,
+    clock: options.clock ?? Date.now,
+  };
+  const outcome = await withGuardedRetry(() => writeInvitationCreate(request, input));
 
-    if (input.participantId !== undefined) {
-      const rostered = await teamParticipant(tx, team.id, input.participantId);
-      if (rostered === undefined) return "no-participant" as const;
-    }
-    if (
-      input.recipientBinding.kind === "confirmed_person" &&
-      !(await confirmedRecipient(tx, input.recipientBinding.personId))
-    ) {
-      return "invalid-recipient" as const;
-    }
-    if (
-      input.replacesGuardianRelationshipId !== undefined &&
-      input.participantId !== undefined &&
-      !(await replacementIsEligible(tx, input.participantId, input.replacesGuardianRelationshipId))
-    ) {
-      return "invalid-replacement" as const;
-    }
-
-    const now = new Date(options.clock?.() ?? Date.now());
-    const nowIso = now.toISOString();
-    // LIVE pending only. Without the expiry predicate an invitation that had
-    // quietly aged out still blocked the label with a 409 — while its link was
-    // already dead everywhere else — so the owner could neither use the old
-    // invitation nor create a new one. `gt` here is the same boundary accept
-    // and `previewInvitation` apply (`expiresAt <= now` is dead).
-    const pending = await tx
-      .select()
-      .from(invitations)
-      .where(
-        and(
-          eq(invitations.teamId, team.id),
-          eq(invitations.inviteeLabel, input.inviteeLabel),
-          eq(invitations.status, "pending"),
-          gt(invitations.expiresAt, nowIso),
-        ),
-      )
-      .get();
-    if (pending !== undefined) return "duplicate" as const;
-    if (
-      await invitationSendLimitReached(
-        tx,
-        { teamId: team.id, personId: identity.person.id },
-        now.getTime(),
-      )
-    ) {
-      return "limit" as const;
-    }
-
-    const row = await tx
-      .insert(invitations)
-      .values({
-        id: `invitation_${crypto.randomUUID()}`,
-        teamId: team.id,
-        invitedRole: input.invitedRole,
-        participantId: input.participantId ?? null,
-        relationship: input.relationship ?? null,
-        inviteeLabel: input.inviteeLabel,
-        tokenHash,
-        status: "pending",
-        // The ACTUAL inviter — an owner-member's invitations record them, not
-        // the team creator.
-        createdByPersonId: identity.person.id,
-        acceptedByPersonId: null,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        expiresAt: new Date(now.getTime() + INVITATION_TTL_MS).toISOString(),
-        ...bindingColumns(input.recipientBinding),
-        replacesGuardianRelationshipId: input.replacesGuardianRelationshipId ?? null,
-      })
-      .returning()
-      .get();
-
-    const delivery = deliveryFor(
-      row,
-      team.name,
-      identity,
-      token,
-      input.recipientBinding,
-      linkOrigin,
-    );
-    await tx.batch([
-      await sealDelivery({
-        invitationId: row.id,
-        tokenHash,
-        delivery,
-        queuedByPersonId: identity.person.id,
-      }),
-    ]);
-    return { row, teamName: team.name, recipient: input.recipientBinding };
-  });
-
-  if (outcome === null) return c.json(teamNotFound, 404);
+  if (outcome === null || outcome === STATE_CHANGED) return c.json(teamNotFound, 404);
   if (outcome === "no-participant") return c.json(participantNotFound, 404);
   if (outcome === "duplicate") return c.json(invitationAlreadyPending, 409);
   if (outcome === "limit") return c.json(invitationLimitReached, 429);
   if (outcome === "invalid-recipient" || outcome === "invalid-replacement") {
     return c.json(invitationRecipientInvalid, 422);
   }
-  await options.outbox.requestSchedule();
+  await outbox.requestSchedule();
   if (deliverer.environment === "development") {
-    await options.outbox.drain();
+    await outbox.drain();
   }
 
-  // Delivery happens AFTER the transaction commits, so a rolled-back
-  // invitation can never have leaked a live link.
+  // Delivery happens AFTER the batch commits, so a rolled-back invitation can
+  // never have leaked a live link.
   const link = deliverer.environment === "development" ? inviteUrlFor(token) : undefined;
 
   return c.json(
@@ -594,6 +771,120 @@ async function createInvitation(
   );
 }
 
+type ResendInput = z.infer<typeof resendInvitationInputSchema>;
+
+/**
+ * Rotate a pending invitation's token and queue its sealed delivery in one
+ * batch. The rotation only lands on the token this attempt read, so a revoke,
+ * an accept or another resend in between rolls the whole batch back.
+ */
+async function writeInvitationResend(
+  request: DeliveryRequest,
+  invitationId: string,
+  input: ResendInput,
+) {
+  const { db, identity, scope } = request;
+  const access = await delegatingAccess(db, scope, identity.person.id);
+  if (access === undefined) return "no-team" as const;
+  const team = access.team;
+
+  const row = await db
+    .select()
+    .from(invitations)
+    .where(and(eq(invitations.id, invitationId), eq(invitations.teamId, team.id)))
+    .get();
+  if (row === undefined) return null;
+  if (row.status !== PENDING) return "not-pending" as const;
+  const sender = { teamId: team.id, personId: identity.person.id };
+  const nowMs = request.clock();
+  if (await invitationSendLimitReached(db, sender, nowMs)) {
+    return "limit" as const;
+  }
+
+  const requestedBinding = input.recipientBinding;
+  if (
+    requestedBinding?.kind === "confirmed_person" &&
+    !(await confirmedRecipient(db, requestedBinding.personId))
+  ) {
+    return "invalid-recipient" as const;
+  }
+  const participantId = row.participantId;
+  const requestedReplacement = input.replacesGuardianRelationshipId;
+  if (requestedReplacement !== undefined) {
+    if (
+      participantId === null ||
+      !(await replacementIsEligible(db, participantId, requestedReplacement))
+    ) {
+      return "invalid-recipient" as const;
+    }
+  }
+  const recipient = requestedBinding ?? rowRecipient(row);
+  if (recipient === undefined) return "invalid-recipient" as const;
+
+  const now = new Date(nowMs);
+  // Rotating the stored hash kills the previously delivered link: its hash
+  // no longer matches anything, so accept answers 404 for it.
+  const rotation = {
+    tokenHash: request.tokenHash,
+    expiresAt: new Date(now.getTime() + INVITATION_TTL_MS).toISOString(),
+    updatedAt: now.toISOString(),
+    // Whoever picks the recipient is the inviter: a rebinding resend must
+    // not let one owner pass off a self-addressed guardian link as
+    // another owner's invitation (see `childEraseAuthority`).
+    ...(requestedBinding === undefined
+      ? {}
+      : { ...bindingColumns(requestedBinding), createdByPersonId: identity.person.id }),
+    ...(requestedReplacement === undefined
+      ? {}
+      : { replacesGuardianRelationshipId: requestedReplacement }),
+  };
+  const rotated: InvitationRow = { ...row, ...rotation };
+  const sealed = await request.outbox.sealDelivery(db, {
+    invitationId: rotated.id,
+    tokenHash: request.tokenHash,
+    delivery: deliveryFor(
+      rotated,
+      team.name,
+      identity,
+      request.token,
+      recipient,
+      request.linkOrigin,
+    ),
+    queuedByPersonId: identity.person.id,
+  });
+  const state: SqlGuard[] = [
+    invitationHolds(rotated.id, { status: PENDING, tokenHash: request.tokenHash }),
+    ...sendsWithinLimits(sender, nowMs),
+    ...(requestedBinding?.kind === "confirmed_person"
+      ? [recipientStillConfirmed(requestedBinding.personId)]
+      : []),
+    ...(requestedReplacement === undefined || participantId === null
+      ? []
+      : [replacementStillEligible(participantId, requestedReplacement)]),
+  ];
+
+  try {
+    await runGuardedBatch(db, proofGuard(access.proof, state), [
+      lockTeamInvitations(db, scope),
+      db
+        .update(invitations)
+        .set(rotation)
+        .where(
+          and(
+            eq(invitations.id, row.id),
+            eq(invitations.status, PENDING),
+            eq(invitations.tokenHash, row.tokenHash),
+          ),
+        ),
+      sealed,
+    ]);
+  } catch (error) {
+    if (error instanceof EvidenceChangedError) return STATE_CHANGED;
+    throw error;
+  }
+  return { row: rotated };
+}
+
 async function resendInvitation(
   c: Context<"/api/teams/:teamId/invitations/:invitationId/resend">,
   db: Db,
@@ -603,7 +894,8 @@ async function resendInvitation(
 ) {
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
-  if (options.outbox === undefined) {
+  const outbox = options.outbox;
+  if (outbox === undefined) {
     return c.json(invitationDeliveryUnavailable, 503);
   }
   const parsedInput = resendInvitationInputSchema.safeParse(c.req.body ?? {});
@@ -613,93 +905,28 @@ async function resendInvitation(
   const tokenHash = await hashInviteToken(token);
   const scope = await requestTeamScope(db, c, c.param("teamId"));
   const linkOrigin = await organizationLinkOrigin(db, scope.organizationId);
-  const outcome = await options.outbox.transaction(async (tx, sealDelivery) => {
-    await lockTeamInvitations(tx, scope);
-    const team = await ownedActiveTeam(tx, scope, identity.person.id);
-    if (team === undefined) return "no-team" as const;
+  const request: DeliveryRequest = {
+    db,
+    outbox,
+    identity,
+    scope,
+    token,
+    tokenHash,
+    linkOrigin,
+    clock: options.clock ?? Date.now,
+  };
+  const outcome = await withGuardedRetry(() =>
+    writeInvitationResend(request, c.param("invitationId"), parsedInput.data),
+  );
 
-    const row = await tx
-      .select()
-      .from(invitations)
-      .where(and(eq(invitations.id, c.param("invitationId")), eq(invitations.teamId, team.id)))
-      .get();
-    if (row === undefined) return null;
-    if (row.status !== "pending") return "not-pending" as const;
-    if (
-      await invitationSendLimitReached(
-        tx,
-        { teamId: team.id, personId: identity.person.id },
-        options.clock?.() ?? Date.now(),
-      )
-    ) {
-      return "limit" as const;
-    }
-
-    const requestedBinding = parsedInput.data.recipientBinding;
-    if (
-      requestedBinding?.kind === "confirmed_person" &&
-      !(await confirmedRecipient(tx, requestedBinding.personId))
-    ) {
-      return "invalid-recipient" as const;
-    }
-    const participantId = row.participantId;
-    const requestedReplacement = parsedInput.data.replacesGuardianRelationshipId;
-    if (requestedReplacement !== undefined) {
-      if (
-        participantId === null ||
-        !(await replacementIsEligible(tx, participantId, requestedReplacement))
-      ) {
-        return "invalid-recipient" as const;
-      }
-    }
-    const existingBinding = rowRecipient(row);
-    const recipient = requestedBinding ?? existingBinding;
-    if (recipient === undefined) return "invalid-recipient" as const;
-
-    const now = new Date(options.clock?.() ?? Date.now());
-    // Rotating the stored hash kills the previously delivered link: its hash
-    // no longer matches anything, so accept answers 404 for it.
-    await tx
-      .update(invitations)
-      .set({
-        tokenHash,
-        expiresAt: new Date(now.getTime() + INVITATION_TTL_MS).toISOString(),
-        updatedAt: now.toISOString(),
-        // Whoever picks the recipient is the inviter: a rebinding resend must
-        // not let one owner pass off a self-addressed guardian link as
-        // another owner's invitation (see `childEraseAuthority`).
-        ...(requestedBinding === undefined
-          ? {}
-          : { ...bindingColumns(requestedBinding), createdByPersonId: identity.person.id }),
-        ...(requestedReplacement === undefined
-          ? {}
-          : { replacesGuardianRelationshipId: requestedReplacement }),
-      })
-      .where(eq(invitations.id, row.id))
-      .run();
-    const rotated = await tx.select().from(invitations).where(eq(invitations.id, row.id)).get();
-    if (rotated === undefined) throw new Error("Invitation disappeared during resend.");
-
-    const delivery = deliveryFor(rotated, team.name, identity, token, recipient, linkOrigin);
-    await tx.batch([
-      await sealDelivery({
-        invitationId: rotated.id,
-        tokenHash,
-        delivery,
-        queuedByPersonId: identity.person.id,
-      }),
-    ]);
-    return { row: rotated, teamName: team.name, recipient };
-  });
-
-  if (outcome === "no-team") return c.json(teamNotFound, 404);
+  if (outcome === "no-team" || outcome === STATE_CHANGED) return c.json(teamNotFound, 404);
   if (outcome === null) return c.json(invitationNotFound, 404);
   if (outcome === "not-pending") return c.json(invitationNotPending, 409);
   if (outcome === "limit") return c.json(invitationLimitReached, 429);
   if (outcome === "invalid-recipient") return c.json(invitationRecipientInvalid, 422);
-  await options.outbox.requestSchedule();
+  await outbox.requestSchedule();
   if (deliverer.environment === "development") {
-    await options.outbox.drain();
+    await outbox.drain();
   }
 
   const link = deliverer.environment === "development" ? inviteUrlFor(token) : undefined;
@@ -713,6 +940,50 @@ async function resendInvitation(
   });
 }
 
+async function writeInvitationRevoke(
+  db: Db,
+  scope: TeamScope,
+  personId: string,
+  invitationId: string,
+  nowIso: string,
+) {
+  const access = await delegatingAccess(db, scope, personId);
+  if (access === undefined) return "no-team" as const;
+
+  const row = await db
+    .select()
+    .from(invitations)
+    .where(and(eq(invitations.id, invitationId), eq(invitations.teamId, access.team.id)))
+    .get();
+  if (row === undefined) return null;
+  // Accepted grants must be withdrawn deliberately (membership management),
+  // not by killing the paper trail — so accepted invitations refuse here.
+  if (row.status === ACCEPTED) return "accepted" as const;
+  // Revoking an already-revoked invitation is an idempotent no-op: the
+  // caller's intent ("this link must be dead") already holds.
+  if (row.status === REVOKED) return { row };
+
+  try {
+    await runGuardedBatch(
+      db,
+      proofGuard(access.proof, [invitationHolds(row.id, { status: REVOKED })]),
+      [
+        lockTeamInvitations(db, scope),
+        db
+          .update(invitations)
+          .set({ status: REVOKED, updatedAt: nowIso })
+          .where(and(eq(invitations.id, row.id), eq(invitations.status, PENDING))),
+      ],
+    );
+  } catch (error) {
+    if (error instanceof EvidenceChangedError) return STATE_CHANGED;
+    throw error;
+  }
+  const revoked = await db.select().from(invitations).where(eq(invitations.id, row.id)).get();
+  if (revoked === undefined) throw new Error("Invitation disappeared during revoke.");
+  return { row: revoked };
+}
+
 async function revokeInvitation(
   c: Context<"/api/teams/:teamId/invitations/:invitationId/revoke">,
   db: Db,
@@ -723,39 +994,17 @@ async function revokeInvitation(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const scope = await requestTeamScope(db, c, c.param("teamId"));
-  const outcome = await db.transaction(async (tx) => {
-    await lockTeamInvitations(tx, scope);
-    const team = await ownedActiveTeam(tx, scope, identity.person.id);
-    if (team === undefined) return "no-team" as const;
+  const outcome = await withGuardedRetry(() =>
+    writeInvitationRevoke(
+      db,
+      scope,
+      identity.person.id,
+      c.param("invitationId"),
+      new Date(options.clock?.() ?? Date.now()).toISOString(),
+    ),
+  );
 
-    const row = await tx
-      .select()
-      .from(invitations)
-      .where(and(eq(invitations.id, c.param("invitationId")), eq(invitations.teamId, team.id)))
-      .get();
-    if (row === undefined) return null;
-    // Accepted grants must be withdrawn deliberately (membership management),
-    // not by killing the paper trail — so accepted invitations refuse here.
-    if (row.status === "accepted") return "accepted" as const;
-    // Revoking an already-revoked invitation is an idempotent no-op: the
-    // caller's intent ("this link must be dead") already holds.
-    if (row.status === "revoked") return { row };
-
-    await tx
-      .update(invitations)
-      .set({
-        status: "revoked",
-        updatedAt: new Date(options.clock?.() ?? Date.now()).toISOString(),
-      })
-      .where(eq(invitations.id, row.id))
-      .run();
-    const revoked = await tx.select().from(invitations).where(eq(invitations.id, row.id)).get();
-    if (revoked === undefined) throw new Error("Invitation disappeared during revoke.");
-
-    return { row: revoked };
-  });
-
-  if (outcome === "no-team") return c.json(teamNotFound, 404);
+  if (outcome === "no-team" || outcome === STATE_CHANGED) return c.json(teamNotFound, 404);
   if (outcome === null) return c.json(invitationNotFound, 404);
   if (outcome === "accepted") return c.json(invitationAlreadyAccepted, 409);
 
@@ -813,13 +1062,20 @@ async function listInvitations(
   });
 }
 
+interface GuardianAcceptPlan {
+  readonly writes: readonly BatchQuery<unknown>[];
+  readonly guards: readonly SqlGuard[];
+}
+
+const NO_GUARDIAN_WRITES: GuardianAcceptPlan = { writes: [], guards: [] };
+
 /**
  * Put the accepting adult on the child's roster as a guardian once. Placeholder
  * replacement is allowed only when the owner named one exact relationship while
  * creating or resending the invitation. Names are never identity evidence.
  */
-async function bindGuardianOnAccept(
-  tx: Db,
+async function guardianAcceptPlan(
+  db: Db,
   input: {
     participantId: string;
     relationship: string;
@@ -827,51 +1083,273 @@ async function bindGuardianOnAccept(
     nowIso: string;
     replacesGuardianRelationshipId: string | null;
   },
-): Promise<void> {
-  const heldEdge = await tx
+): Promise<GuardianAcceptPlan> {
+  const heldEdge = await db
     .select()
     .from(guardianRelationships)
     .where(
       and(
         eq(guardianRelationships.guardianPersonId, input.guardian.id),
         eq(guardianRelationships.participantId, input.participantId),
-        eq(guardianRelationships.status, "active"),
+        eq(guardianRelationships.status, ACTIVE),
       ),
     )
     .get();
-  if (heldEdge !== undefined && input.replacesGuardianRelationshipId === null) return;
-
-  if (input.replacesGuardianRelationshipId !== null) {
-    await tx
-      .update(guardianRelationships)
-      .set(
-        heldEdge === undefined
-          ? {
-              guardianPersonId: input.guardian.id,
-              guardianNameKey: ACCOUNT_BOUND_GUARDIAN_NAME_KEY,
-              updatedAt: input.nowIso,
-            }
-          : { status: "revoked", updatedAt: input.nowIso },
-      )
-      .where(eq(guardianRelationships.id, input.replacesGuardianRelationshipId))
-      .run();
-    return;
+  if (heldEdge !== undefined && input.replacesGuardianRelationshipId === null) {
+    return NO_GUARDIAN_WRITES;
   }
 
-  await tx
-    .insert(guardianRelationships)
-    .values({
-      id: `guardian_relationship_${crypto.randomUUID()}`,
-      guardianPersonId: input.guardian.id,
-      participantId: input.participantId,
-      relationship: input.relationship,
-      guardianNameKey: ACCOUNT_BOUND_GUARDIAN_NAME_KEY,
-      status: "active",
-      permissions: JSON.stringify(DEFAULT_GUARDIAN_PERMISSIONS),
-      createdAt: input.nowIso,
-      updatedAt: input.nowIso,
-    })
-    .run();
+  if (input.replacesGuardianRelationshipId !== null) {
+    return {
+      writes: [
+        abortUnless(
+          replacementStillEligible(input.participantId, input.replacesGuardianRelationshipId),
+        ),
+        db
+          .update(guardianRelationships)
+          .set(
+            heldEdge === undefined
+              ? {
+                  guardianPersonId: input.guardian.id,
+                  guardianNameKey: ACCOUNT_BOUND_GUARDIAN_NAME_KEY,
+                  updatedAt: input.nowIso,
+                }
+              : { status: REVOKED, updatedAt: input.nowIso },
+          )
+          .where(eq(guardianRelationships.id, input.replacesGuardianRelationshipId)),
+      ],
+      guards: [],
+    };
+  }
+
+  return {
+    writes: [
+      db.insert(guardianRelationships).values({
+        id: `guardian_relationship_${crypto.randomUUID()}`,
+        guardianPersonId: input.guardian.id,
+        participantId: input.participantId,
+        relationship: input.relationship,
+        guardianNameKey: ACCOUNT_BOUND_GUARDIAN_NAME_KEY,
+        status: ACTIVE,
+        permissions: JSON.stringify(DEFAULT_GUARDIAN_PERMISSIONS),
+        createdAt: input.nowIso,
+        updatedAt: input.nowIso,
+      }),
+    ],
+    guards: [activeGuardianLinksAre(input.guardian.id, input.participantId, 1)],
+  };
+}
+
+function activeGuardianLinksAre(personId: string, participantId: string, count: number): SqlGuard {
+  return {
+    sql: "(SELECT COUNT(*) FROM guardian_relationships WHERE guardian_relationships.guardian_person_id = ? AND guardian_relationships.participant_id = ? AND guardian_relationships.status = ?) = ?",
+    params: [personId, participantId, ACTIVE, count],
+  };
+}
+
+interface ExpectedMembership {
+  readonly id: string;
+  readonly role: string;
+}
+
+/** The person's active memberships on the team are exactly `expected`, no more and no fewer. */
+function activeMembershipsAre(
+  teamId: string,
+  personId: string,
+  expected: readonly ExpectedMembership[],
+): SqlGuard {
+  return allOf([
+    {
+      sql: "(SELECT COUNT(*) FROM adult_memberships WHERE adult_memberships.team_id = ? AND adult_memberships.person_id = ? AND adult_memberships.status = ?) = ?",
+      params: [teamId, personId, ACTIVE, expected.length],
+    },
+    ...expected.map((membership) => ({
+      sql: "EXISTS (SELECT 1 FROM adult_memberships WHERE adult_memberships.id = ? AND adult_memberships.role = ? AND adult_memberships.status = ?)",
+      params: [membership.id, membership.role, ACTIVE],
+    })),
+  ]);
+}
+
+function teamStillActive(teamId: string, organizationId: string): SqlGuard {
+  return {
+    sql: "EXISTS (SELECT 1 FROM teams WHERE teams.id = ? AND teams.status = ? AND teams.organization_id = ?)",
+    params: [teamId, ACTIVE, organizationId],
+  };
+}
+
+interface AcceptRequest {
+  readonly db: Db;
+  readonly identity: AdultIdentity;
+  readonly tokenHash: string;
+  readonly organizationId: string;
+  readonly clock: () => number;
+  readonly verifiedEmails: (db: Db, personId: string) => Promise<readonly string[]>;
+}
+
+/**
+ * Read the invitation and the adult's current grants, then accept in one
+ * batch: claim the invitation with this attempt's marker, abort unless the
+ * claim is this attempt's, write the grants, and abort unless the grants and
+ * the team are what the read saw.
+ */
+async function writeInvitationAccept(request: AcceptRequest) {
+  const { db, identity, tokenHash, organizationId } = request;
+  const row = await db.select().from(invitations).where(eq(invitations.tokenHash, tokenHash)).get();
+  // Unknown, revoked, and expired all hide behind the same 404 — a token is
+  // not proof an invitation exists.
+  if (row === undefined || row.status === REVOKED) return null;
+  if (!isInvitedRole(row.invitedRole)) return null;
+
+  const team = await db
+    .select()
+    .from(teams)
+    .where(
+      and(
+        eq(teams.id, row.teamId),
+        eq(teams.status, ACTIVE),
+        eq(teams.organizationId, organizationId),
+      ),
+    )
+    .get();
+  if (team === undefined) return null;
+
+  if (row.status === ACCEPTED) {
+    // Duplicate-accept semantics: IDEMPOTENT for the adult who already
+    // accepted (an accept flow retried by refresh/double-tap must not
+    // error). A used single-use token presented by a different adult gets
+    // the same hiding answer as an unknown token.
+    if (row.acceptedByPersonId !== identity.person.id) return null;
+
+    // The retry reports the role in force NOW — a later invitation may have
+    // upgraded it. A membership that has since been REVOKED grants nothing,
+    // and this endpoint refuses to claim otherwise: the token collapses into
+    // the same hiding 404 an unknown one gets.
+    const grantedRole = await heldTeamRole(db, team.id, identity.person.id);
+    return grantedRole === undefined ? null : { row, team, grantedRole };
+  }
+
+  const nowIso = new Date(request.clock()).toISOString();
+  if (row.expiresAt <= nowIso) return null;
+  if (!(await recipientMatches(db, row, identity.person.id, request.verifiedEmails))) {
+    return null;
+  }
+  if (
+    row.participantId !== null &&
+    row.replacesGuardianRelationshipId !== null &&
+    !(await replacementIsEligible(db, row.participantId, row.replacesGuardianRelationshipId))
+  ) {
+    return null;
+  }
+
+  // No identity duplication: the accepting adult keeps their existing
+  // Person/Account — acceptance only BINDS that person to the team (and
+  // optionally to a participant), it never creates people.
+  //
+  // A membership already in force is UPGRADED when this invitation outranks
+  // it (an adult member who accepts an owner invitation manages from here
+  // on) and left completely alone when it would reduce it (an owner who
+  // accepts a later adult invitation stays an owner). `grantedRole` is what
+  // the row grants once this batch commits — the ONLY role reported back, so
+  // the answer can never outrun the grant.
+  const membershipRows = await activeMemberships(db, team.id, identity.person.id);
+  const heldRole = grantedAccess(membershipRows.map((membership) => membership.role))?.role;
+  const upgrades = roleOutranks(row.invitedRole, heldRole);
+  const grantedRole = upgrades ? row.invitedRole : (heldRole ?? row.invitedRole);
+
+  const newMembership = {
+    id: `adult_membership_${crypto.randomUUID()}`,
+    teamId: team.id,
+    personId: identity.person.id,
+    role: row.invitedRole,
+    status: ACTIVE,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  const membershipWrites =
+    membershipRows.length === 0
+      ? [db.insert(adultMemberships).values(newMembership)]
+      : upgrades
+        ? // Every active row moves together: a duplicate row can never be left
+          // behind holding a weaker role for the fold to trip over, and since the
+          // invited role outranks the strongest of them, no row is reduced.
+          [
+            db
+              .update(adultMemberships)
+              .set({ role: row.invitedRole, updatedAt: nowIso })
+              .where(
+                and(
+                  eq(adultMemberships.teamId, team.id),
+                  eq(adultMemberships.personId, identity.person.id),
+                  eq(adultMemberships.status, ACTIVE),
+                ),
+              ),
+          ]
+        : [];
+  const expectedMemberships: ExpectedMembership[] =
+    membershipRows.length === 0
+      ? [{ id: newMembership.id, role: newMembership.role }]
+      : membershipRows.map((membership) => ({
+          id: membership.id,
+          role: upgrades ? row.invitedRole : membership.role,
+        }));
+
+  // Create enforces that participantId and relationship travel together.
+  const guardian =
+    row.participantId !== null && row.relationship !== null
+      ? await guardianAcceptPlan(db, {
+          participantId: row.participantId,
+          relationship: row.relationship,
+          guardian: identity.person,
+          nowIso,
+          replacesGuardianRelationshipId: row.replacesGuardianRelationshipId,
+        })
+      : NO_GUARDIAN_WRITES;
+
+  const attemptId = `invitation_accept_${crypto.randomUUID()}`;
+  const accepted: InvitationRow = {
+    ...row,
+    status: ACCEPTED,
+    acceptedByPersonId: identity.person.id,
+    acceptAttemptId: attemptId,
+    updatedAt: nowIso,
+  };
+
+  try {
+    await db.batch([
+      lockTeamInvitations(db, { teamId: team.id, organizationId }),
+      db
+        .update(invitations)
+        .set({
+          status: ACCEPTED,
+          acceptedByPersonId: identity.person.id,
+          acceptAttemptId: attemptId,
+          updatedAt: nowIso,
+        })
+        .where(
+          and(
+            eq(invitations.id, row.id),
+            eq(invitations.status, PENDING),
+            eq(invitations.tokenHash, tokenHash),
+            gt(invitations.expiresAt, nowIso),
+          ),
+        ),
+      abortUnless(invitationHolds(row.id, { status: ACCEPTED, acceptAttemptId: attemptId })),
+      ...membershipWrites,
+      ...guardian.writes,
+      abortUnless(
+        allOf([
+          teamStillActive(team.id, organizationId),
+          activeMembershipsAre(team.id, identity.person.id, expectedMemberships),
+          ...guardian.guards,
+        ]),
+      ),
+    ]);
+  } catch (error) {
+    if (isBatchGuardAbort(error)) return STATE_CHANGED;
+    throw error;
+  }
+
+  return { row: accepted, team, grantedRole };
 }
 
 async function acceptInvitation(
@@ -884,159 +1362,17 @@ async function acceptInvitation(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const input = c.valid(invitationTokenInputSchema);
-  const tokenHash = await hashInviteToken(input.token);
-  const organizationId = await requestOrganizationId(db, c);
-  const outcome = await db.transaction(async (tx) => {
-    const candidate = await tx
-      .select()
-      .from(invitations)
-      .where(eq(invitations.tokenHash, tokenHash))
-      .get();
-    if (candidate === undefined) return null;
-    await lockTeamInvitations(tx, { teamId: candidate.teamId, organizationId });
-    // The token may have been rotated or consumed while waiting for the lock.
-    const row = await tx
-      .select()
-      .from(invitations)
-      .where(eq(invitations.tokenHash, tokenHash))
-      .get();
-    // Unknown, revoked, and expired all hide behind the same 404 — a token is
-    // not proof an invitation exists.
-    if (row === undefined || row.status === "revoked") return null;
-    if (!isInvitedRole(row.invitedRole)) return null;
+  const request: AcceptRequest = {
+    db,
+    identity,
+    tokenHash: await hashInviteToken(input.token),
+    organizationId: await requestOrganizationId(db, c),
+    clock: options.clock ?? Date.now,
+    verifiedEmails: options.verifiedEmails ?? verifiedRecipientEmails,
+  };
+  const outcome = await withGuardedRetry(() => writeInvitationAccept(request));
 
-    const team = await tx
-      .select()
-      .from(teams)
-      .where(
-        and(
-          eq(teams.id, row.teamId),
-          eq(teams.status, "active"),
-          eq(teams.organizationId, organizationId),
-        ),
-      )
-      .get();
-    if (team === undefined) return null;
-
-    if (row.status === "accepted") {
-      // Duplicate-accept semantics: IDEMPOTENT for the adult who already
-      // accepted (an accept flow retried by refresh/double-tap must not
-      // error). A used single-use token presented by a different adult gets
-      // the same hiding answer as an unknown token.
-      if (row.acceptedByPersonId !== identity.person.id) return null;
-
-      // The retry reports the role in force NOW — a later invitation may have
-      // upgraded it. A membership that has since been REVOKED grants nothing,
-      // and this endpoint refuses to claim otherwise: the token collapses into
-      // the same hiding 404 an unknown one gets.
-      const grantedRole = await heldTeamRole(tx, team.id, identity.person.id);
-      return grantedRole === undefined ? null : { row, team, grantedRole };
-    }
-
-    const nowIso = new Date(options.clock?.() ?? Date.now()).toISOString();
-    if (row.expiresAt <= nowIso) return null;
-    if (
-      !(await recipientMatches(
-        tx,
-        row,
-        identity.person.id,
-        options.verifiedEmails ?? verifiedRecipientEmails,
-      ))
-    ) {
-      return null;
-    }
-    if (
-      row.participantId !== null &&
-      row.replacesGuardianRelationshipId !== null &&
-      !(await replacementIsEligible(tx, row.participantId, row.replacesGuardianRelationshipId))
-    ) {
-      return null;
-    }
-
-    // Claim the single-use token before granting membership or guardianship.
-    // The conditional write takes the row lock on PostgreSQL, so a concurrent
-    // revoke/rotation wins cleanly instead of allowing a stale read to revive
-    // a revoked invitation.
-    const consumed = await tx
-      .update(invitations)
-      .set({
-        status: "accepted",
-        acceptedByPersonId: identity.person.id,
-        updatedAt: nowIso,
-      })
-      .where(
-        and(
-          eq(invitations.id, row.id),
-          eq(invitations.status, "pending"),
-          eq(invitations.tokenHash, tokenHash),
-        ),
-      )
-      .run();
-    if (consumed.changes !== 1) return null;
-
-    // No identity duplication: the accepting adult keeps their existing
-    // Person/Account — acceptance only BINDS that person to the team (and
-    // optionally to a participant), it never creates people.
-    //
-    // A membership already in force is UPGRADED when this invitation outranks
-    // it (an adult member who accepts an owner invitation manages from here
-    // on) and left completely alone when it would reduce it (an owner who
-    // accepts a later adult invitation stays an owner). `grantedRole` is what
-    // the row grants once this transaction commits — the ONLY role reported
-    // back, so the answer can never outrun the grant.
-    const membershipRows = await activeMemberships(tx, team.id, identity.person.id);
-    const heldRole = grantedAccess(membershipRows.map((membership) => membership.role))?.role;
-    const upgrades = roleOutranks(row.invitedRole, heldRole);
-
-    if (membershipRows.length === 0) {
-      await tx
-        .insert(adultMemberships)
-        .values({
-          id: `adult_membership_${crypto.randomUUID()}`,
-          teamId: team.id,
-          personId: identity.person.id,
-          role: row.invitedRole,
-          status: "active",
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        })
-        .run();
-    } else if (upgrades) {
-      // Every active row moves together: a duplicate row can never be left
-      // behind holding a weaker role for the fold to trip over, and since the
-      // invited role outranks the strongest of them, no row is reduced.
-      await tx
-        .update(adultMemberships)
-        .set({ role: row.invitedRole, updatedAt: nowIso })
-        .where(
-          and(
-            eq(adultMemberships.teamId, team.id),
-            eq(adultMemberships.personId, identity.person.id),
-            eq(adultMemberships.status, "active"),
-          ),
-        )
-        .run();
-    }
-    const grantedRole = upgrades ? row.invitedRole : (heldRole ?? row.invitedRole);
-
-    // Create enforces that participantId and relationship travel together.
-    if (row.participantId !== null && row.relationship !== null) {
-      await bindGuardianOnAccept(tx, {
-        participantId: row.participantId,
-        relationship: row.relationship,
-        guardian: identity.person,
-        nowIso,
-        replacesGuardianRelationshipId: row.replacesGuardianRelationshipId,
-      });
-    }
-
-    const accepted = await tx.select().from(invitations).where(eq(invitations.id, row.id)).get();
-    if (accepted === undefined) throw new Error("Invitation disappeared during accept.");
-
-    return { row: accepted, team, grantedRole };
-  });
-
-  if (outcome === null) return c.json(invitationNotFound, 404);
+  if (outcome === null || outcome === STATE_CHANGED) return c.json(invitationNotFound, 404);
 
   // The accept response deliberately omits the invitee label (the inviter's
   // wording may reference a child's first name) and the participant id — the
