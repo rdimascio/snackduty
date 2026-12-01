@@ -31,7 +31,11 @@ import {
 } from "./identity";
 import { devPersonaProvider } from "./identity-providers";
 import { registerAttendanceRoutes } from "./attendance";
-import { createCalendarFeeds, registerCalendarFeedRoutes } from "./calendar-feeds";
+import {
+  addCalendarFeedOneActiveIndex,
+  createCalendarFeeds,
+  registerCalendarFeedRoutes,
+} from "./calendar-feeds";
 import { createDuties, registerDutyRoutes } from "./duties";
 import { createEvents, registerEventRoutes } from "./events";
 import { createEventCreationReceipts } from "./event-creation-receipts";
@@ -181,6 +185,7 @@ export const applicationMigrations = [
   createBatchGuard,
   createOrganizations,
   addSignInClaimMarkers,
+  addCalendarFeedOneActiveIndex,
 ];
 /** Pure composition: callers own service lifecycle and provider selection. */
 function registerLessonSurface(app: Lesto, options: ApplicationOptions): Lesto {

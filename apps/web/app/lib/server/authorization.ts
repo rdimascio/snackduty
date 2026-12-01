@@ -47,7 +47,11 @@ const ACTIVE = "active";
 
 type StoredValue = string | null;
 
-function rowUnchanged(table: string, columns: Readonly<Record<string, StoredValue>>): SqlGuard {
+/** An EXISTS that holds while `table` has a row with exactly these stored column values. */
+export function rowUnchanged(
+  table: string,
+  columns: Readonly<Record<string, StoredValue>>,
+): SqlGuard {
   const entries = Object.entries(columns);
   return {
     sql: `EXISTS (SELECT 1 FROM ${table} WHERE ${entries
@@ -336,6 +340,52 @@ export async function authorizationContext(db: Db, personId: string, target: Aut
       accountId: accountIdSchema.parse(account.id),
       personId: personIdSchema.parse(personId),
     },
+  };
+}
+
+export type ActorOrganizationEvidence =
+  | { readonly ok: true; readonly proof: EvidenceProof }
+  | { readonly ok: false; readonly refusal: "actor_inactive" | "organization_inactive" };
+
+/**
+ * The evidence for a write that has no team yet, such as creating one: the
+ * actor's active account and person, and the request organization, active.
+ */
+export async function actorOrganizationEvidence(
+  db: Db,
+  personId: string,
+  organizationId: string,
+): Promise<ActorOrganizationEvidence> {
+  const account = await db
+    .select()
+    .from(accounts)
+    .where(and(eq(accounts.personId, personId), eq(accounts.status, ACTIVE)))
+    .get();
+  const person = await db
+    .select()
+    .from(people)
+    .where(and(eq(people.id, personId), eq(people.status, ACTIVE)))
+    .get();
+  if (account === undefined || person === undefined) {
+    return { ok: false, refusal: "actor_inactive" };
+  }
+  const organization = await db
+    .select()
+    .from(organizations)
+    .where(and(eq(organizations.id, organizationId), eq(organizations.status, ACTIVE)))
+    .get();
+  if (organization === undefined) return { ok: false, refusal: "organization_inactive" };
+  return {
+    ok: true,
+    proof: [
+      rowUnchanged("accounts", {
+        id: account.id,
+        person_id: account.personId,
+        status: account.status,
+      }),
+      rowUnchanged("people", { id: person.id, status: person.status }),
+      rowUnchanged("organizations", { id: organization.id, status: organization.status }),
+    ],
   };
 }
 

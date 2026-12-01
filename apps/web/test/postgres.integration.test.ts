@@ -49,10 +49,14 @@ function errorCode(pending: Promise<unknown>): Promise<unknown> {
   );
 }
 
-async function boot(runtimeClock: () => number = clock) {
+async function boot(
+  runtimeClock: () => number = clock,
+  extraEnvironment: Readonly<Record<string, string>> = {},
+) {
   if (!databaseUrl) throw new Error("Run bash scripts/runtime/postgres-integration.sh");
   const runtime = await openRuntimeApplication(
     runtimeConfiguration({
+      ...extraEnvironment,
       SNACKDAY_RUNTIME_MODE: "staging",
       SNACKDAY_DATABASE_DIALECT: "postgres",
       DATABASE_URL: databaseUrl,
@@ -607,6 +611,60 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
       );
     expect(["2029-02-13", "2029-03-13"]).toContain(untilDate);
     expect(await states()).toEqual(untilDate === "2029-02-13" ? twoLast : sixDates.map(scheduled));
+  }, 30_000);
+
+  it("keeps one active calendar feed when two pools mint at once, and grants a co-coach in one batch", async () => {
+    const feedRoutes = { SNACKDAY_UPSTREAM_CREDENTIAL_PATH_LOGGING_SAFE: "true" };
+    const runtime = await boot(clock, feedRoutes);
+    const peer = await boot(clock, feedRoutes);
+    const owner = await adult(runtime, "feed_owner");
+    await adult(runtime, "feed_member");
+    const created = await runtime.app.handle("POST", "/api/teams", {
+      headers: headers(owner),
+      body: { name: "Postgres feeds" },
+    });
+    expect(created.status).toBe(201);
+    const { team } = z.object({ team: entity }).parse(JSON.parse(created.body));
+    const mint = (app: RuntimeApplication) => () =>
+      app.app.handle("POST", `/api/teams/${team.id}/calendar-feed`, { headers: headers(owner) });
+
+    // Reads pass the lock; each mint's batch waits at its insert, after both
+    // have read that no active feed exists. The partial index then decides.
+    const mints = await race(
+      runtime,
+      team.id,
+      [mint(runtime), mint(peer)],
+      "LOCK TABLE calendar_feed_tokens IN EXCLUSIVE MODE",
+    );
+    expect(mints.map((response) => response.status).toSorted()).toEqual([200, 201]);
+    const active = z
+      .object({ count: z.number() })
+      .parse(
+        await runtime.sql
+          .prepare(
+            "SELECT COUNT(*)::integer AS count FROM calendar_feed_tokens WHERE team_id = ? AND status = 'active'",
+          )
+          .get([team.id]),
+      );
+    expect(active.count).toBe(1);
+
+    const now = new Date(clock()).toISOString();
+    await runtime.sql
+      .prepare(
+        "INSERT INTO adult_memberships (id, team_id, person_id, role, status, created_at, updated_at) VALUES (?, ?, ?, 'adult', 'active', ?, ?)",
+      )
+      .run(["adult_membership_feed_member", team.id, "person_feed_member", now, now]);
+    const granted = await peer.app.handle(
+      "POST",
+      `/api/teams/${team.id}/adult-members/person_feed_member/co-coach/grant`,
+      { headers: headers(owner) },
+    );
+    expect(granted.status).toBe(200);
+    expect(
+      await runtime.sql
+        .prepare("SELECT role, status FROM adult_memberships WHERE id = ?")
+        .get(["adult_membership_feed_member"]),
+    ).toEqual({ role: "coach", status: "active" });
   }, 30_000);
 
   it("rolls back a whole batch when its abortUnless guard fails, and maps it to EvidenceChangedError", async () => {

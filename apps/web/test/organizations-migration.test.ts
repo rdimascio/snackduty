@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { SEED_DIRECTORY, seedFiles } from "../app/dev/seed-database";
 import { SEED_TEAMS } from "../app/dev/seed-personas";
+import { addCalendarFeedOneActiveIndex } from "../app/lib/server/calendar-feeds";
 import { applicationMigrations } from "../app/lib/server/composition";
 import { addSignInClaimMarkers } from "../app/lib/server/email-sign-in";
 import {
@@ -273,6 +274,7 @@ describe("the organizations migration", () => {
     await migrateAll(sql);
 
     const migrator = new Migrator(sql, applicationMigrations, { dialect: "sqlite" });
+    expect(await migrator.rollback()).toBe(addCalendarFeedOneActiveIndex.version);
     expect(await migrator.rollback()).toBe(addSignInClaimMarkers.version);
     expect(await migrator.rollback()).toBe(createOrganizations.version);
 
