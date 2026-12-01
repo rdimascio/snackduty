@@ -16,6 +16,7 @@ import {
 import { registerSessionRoutes } from "./session-routes";
 import { registerErasureRoutes } from "./erasure";
 import {
+  addSignInClaimMarkers,
   createEmailSignIn,
   createEmailSignInSchema,
   registerEmailSignInRoutes,
@@ -183,6 +184,7 @@ export const applicationMigrations = [
   addRosterNameKeys,
   createBatchGuard,
   createOrganizations,
+  addSignInClaimMarkers,
   addCalendarFeedOneActiveIndex,
 ];
 /** Pure composition: callers own service lifecycle and provider selection. */

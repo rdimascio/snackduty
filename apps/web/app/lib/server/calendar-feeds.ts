@@ -43,9 +43,10 @@ import type { Context, Lesto } from "@lesto/web";
 
 import { proofGuard, rowUnchanged, runGuardedBatch } from "./authorization";
 import { generateBearerToken, hashBearerToken } from "./bearer-tokens";
-import { eventOccurrences, eventSeries, isUniqueViolation } from "./events";
+import { eventOccurrences, eventSeries } from "./events";
 import { guardedOrChanged, retryGuardedWrite } from "./guarded-retry";
 import { authenticatedAdult, people } from "./identity";
+import { isUniqueViolation } from "./unique-violation";
 import { icsCalendarText } from "./ics";
 import type { IcsEvent } from "./ics";
 import { readableActiveTeam, requestTeamScope, teamAccess, teams } from "./teams";

@@ -20,6 +20,8 @@ const TEST_FILE = /\.test\.tsx?$/u;
 const UNGUARDED_BATCH_ALLOWLIST: BatchAllowlist = {
   "coach/lesson-requests.ts#record": "public lesson request form; no actor",
   "lib/server/authentication.ts#challenge": "Apple challenge before sign-in; no actor",
+  "lib/server/identity.ts#ensurePersonaRows":
+    "no actor: dev sign-in; primary keys refuse a racing insert",
   "lib/server/invitations.ts#createInvitation":
     "still inside transaction(); remove when the invitations slice lands",
   "lib/server/invitations.ts#resendInvitation":
@@ -34,10 +36,7 @@ const REMAINING_TRANSACTIONS: Readonly<Record<string, number>> = {
   "dev/seed-database.ts": 1,
   "dev/skill-events.ts": 1,
   "lessons/lessons.ts": 1,
-  "lib/server/authentication.ts": 1,
-  "lib/server/email-sign-in.ts": 2,
   "lib/server/erasure.ts": 2,
-  "lib/server/identity.ts": 1,
   "lib/server/invitation-outbox.ts": 1,
   "lib/server/invitations.ts": 4,
   "lib/server/roster-import.ts": 1,

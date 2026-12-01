@@ -9,7 +9,9 @@ import {
   proofGuard,
   runGuardedBatch,
 } from "../app/lib/server/authorization";
+import { generateBearerToken, hashBearerToken } from "../app/lib/server/bearer-tokens";
 import { applicationMigrations } from "../app/lib/server/composition";
+import { EMAIL_SIGN_IN_TTL_MS, emailSignInLinks } from "../app/lib/server/email-sign-in";
 import { errorChain } from "../app/lib/server/error-chain";
 import { accounts, people, VERIFIED_SESSION_COOKIE } from "../app/lib/server/identity";
 import { createOrganizations, SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
@@ -47,7 +49,7 @@ function errorCode(pending: Promise<unknown>): Promise<unknown> {
   );
 }
 
-async function boot() {
+async function boot(runtimeClock: () => number = clock) {
   if (!databaseUrl) throw new Error("Run bash scripts/runtime/postgres-integration.sh");
   const runtime = await openRuntimeApplication(
     runtimeConfiguration({
@@ -59,7 +61,7 @@ async function boot() {
       SNACKDAY_APPLE_CLIENT_ID: "com.snackday.postgres-fixture",
     }),
     {
-      clock,
+      clock: runtimeClock,
       inviteDelivery: delivery,
       invitationCipher: aesGcmInvitationPayloadCipher(new Uint8Array(32).fill(7)),
     },
@@ -71,6 +73,39 @@ async function boot() {
 afterAll(async () => {
   for (const runtime of opened) await runtime.close();
 });
+
+const LOCK_EMAIL_LINK = "UPDATE email_sign_in_links SET id = id WHERE id = ?";
+
+async function storeEmailLink(
+  runtime: RuntimeApplication,
+  id: string,
+  normalizedEmail: string,
+): Promise<string> {
+  const now = clock();
+  const token = generateBearerToken();
+  await runtime.db
+    .insert(emailSignInLinks)
+    .values({
+      id,
+      tokenHash: await hashBearerToken(token),
+      normalizedEmail,
+      status: "pending",
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + EMAIL_SIGN_IN_TTL_MS).toISOString(),
+      sentAt: null,
+      consumedAt: null,
+    })
+    .run();
+  return token;
+}
+
+function verifyEmailLink(runtime: RuntimeApplication, token: string) {
+  return () =>
+    runtime.app.handle("POST", "/api/auth/email/verify", {
+      headers: { "sec-fetch-site": "same-origin" },
+      body: { token, adultConsent: true },
+    });
+}
 
 async function adult(runtime: RuntimeApplication, id: string) {
   const now = new Date(clock()).toISOString();
@@ -638,6 +673,75 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
     expect(
       await runtime.sql.prepare("SELECT COUNT(*)::integer AS count FROM batch_guard").get(),
     ).toEqual({ count: 0 });
+  }, 30_000);
+
+  it("signs in exactly one of two concurrent redeems of one email link", async () => {
+    const runtime = await boot();
+    const peer = await boot();
+    const linkId = "email_sign_in_pg_race";
+    const email = "pg-race@example.test";
+    const token = await storeEmailLink(runtime, linkId, email);
+
+    const responses = await race(
+      runtime,
+      linkId,
+      [verifyEmailLink(runtime, token), verifyEmailLink(peer, token)],
+      LOCK_EMAIL_LINK,
+    );
+
+    expect(responses.map((response) => response.status).toSorted()).toEqual([200, 401]);
+    const count = async (statement: string) =>
+      z.object({ count: z.number() }).parse(await runtime.sql.prepare(statement).get([email]))
+        .count;
+    expect(
+      await count(
+        "SELECT COUNT(*)::integer AS count FROM provider_identity_links WHERE subject = ?",
+      ),
+    ).toBe(1);
+    expect(
+      await count(
+        "SELECT COUNT(*)::integer AS count FROM lesto_sessions WHERE user_id IN (SELECT account_id FROM provider_identity_links WHERE subject = ?)",
+      ),
+    ).toBe(1);
+  }, 30_000);
+
+  it("leaves no write from the losing redeem of a returning adult", async () => {
+    const runtimeNow = clock() + 1_000;
+    const peerNow = clock() + 2_000;
+    const runtime = await boot(() => runtimeNow);
+    const peer = await boot(() => peerNow);
+    const email = "pg-returning@example.test";
+    const firstToken = await storeEmailLink(runtime, "email_sign_in_pg_first", email);
+    expect((await verifyEmailLink(runtime, firstToken)()).status).toBe(200);
+    const linkId = "email_sign_in_pg_returning";
+    const token = await storeEmailLink(runtime, linkId, email);
+
+    const responses = await race(
+      runtime,
+      linkId,
+      [verifyEmailLink(runtime, token), verifyEmailLink(peer, token)],
+      LOCK_EMAIL_LINK,
+    );
+
+    expect(responses.map((response) => response.status).toSorted()).toEqual([200, 401]);
+    const winnerNow = responses[0]?.status === 200 ? runtimeNow : peerNow;
+    const accountRow = z
+      .object({ account_id: z.string() })
+      .parse(
+        await runtime.sql
+          .prepare("SELECT account_id FROM provider_identity_links WHERE subject = ?")
+          .get([email]),
+      );
+    expect(
+      await runtime.sql
+        .prepare("SELECT verified_at FROM verified_identity_emails WHERE account_id = ?")
+        .all([accountRow.account_id]),
+    ).toEqual([{ verified_at: new Date(winnerNow).toISOString() }]);
+    expect(
+      await runtime.sql
+        .prepare("SELECT COUNT(*)::integer AS count FROM lesto_sessions WHERE user_id = ?")
+        .get([accountRow.account_id]),
+    ).toEqual({ count: 2 });
   }, 30_000);
 
   it("puts every team in an organization, seeds the three organizations and enforces the constraints", async () => {
