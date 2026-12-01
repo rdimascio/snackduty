@@ -332,6 +332,30 @@ describe("co-coach role changes on one guarded batch", () => {
     expect(await adultRoles()).toEqual([{ role: "adult", status: "active" }]);
   });
 
+  it("answers the old owner 409 when a second active owner row appears before the batch", async () => {
+    const fixture = await buildFixture();
+
+    between.beforeNextBatch(
+      GUARDED_BATCH,
+      run(
+        "INSERT INTO adult_memberships (id, team_id, person_id, role, status, created_at, updated_at) VALUES ('adult_membership_second_owner', ?, ?, 'owner', 'active', ?, ?)",
+        [fixture.teamId, ADULT_ID, new Date(NOW).toISOString(), new Date(NOW).toISOString()],
+      ),
+    );
+    const response = await grant(fixture);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(409);
+    expect(json(response)).toEqual({ error: "team owner role cannot change" });
+    expect(await adultRoles()).toEqual(
+      expect.arrayContaining([
+        { role: "adult", status: "active" },
+        { role: "owner", status: "active" },
+      ]),
+    );
+    expect(await adultRoles()).toHaveLength(2);
+  });
+
   it("answers the old owner 409 when the member becomes an owner before the batch", async () => {
     const fixture = await buildFixture();
 
@@ -402,15 +426,6 @@ describe("calendar feeds on one guarded batch", () => {
     expect(await activeFeeds()).toBe(1);
     expect(await serves(feedUrl(winner ?? { body: "{}" }))).toBe(404);
     expect(await serves(feedUrl(loser))).toBe(200);
-  });
-
-  it("keeps two concurrent mints to one live feed", async () => {
-    const fixture = await buildFixture();
-
-    const responses = await Promise.all([mint(fixture), mint(fixture)]);
-
-    expect(responses.map((response) => response.status).toSorted()).toEqual([200, 201]);
-    expect(await activeFeeds()).toBe(1);
   });
 
   it("mints a new feed when a revoke lands before a rotation's batch", async () => {

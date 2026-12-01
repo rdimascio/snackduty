@@ -134,32 +134,6 @@ export function projectSeason(row: SeasonRow): Season {
   return seasonSchema.parse(band === undefined ? season : { ...season, lessonAgeBand: band });
 }
 
-function storedLessonAgeBand(band: AgeBand | null): string | null {
-  return band === null ? null : JSON.stringify({ min: band.min, max: band.max });
-}
-
-export async function writeSeasonLessonAgeBand(
-  tx: Db,
-  seasonId: string,
-  band: AgeBand | null,
-  clock: Clock,
-): Promise<Season | undefined> {
-  await tx
-    .update(seasons)
-    .set({
-      lessonAgeBand: storedLessonAgeBand(band),
-      updatedAt: new Date(clock()).toISOString(),
-    })
-    .where(and(eq(seasons.id, seasonId), eq(seasons.status, "active")))
-    .run();
-  const row = await tx
-    .select()
-    .from(seasons)
-    .where(and(eq(seasons.id, seasonId), eq(seasons.status, "active")))
-    .get();
-  return row === undefined ? undefined : projectSeason(row);
-}
-
 // Adult team membership is TEAM-scoped, mirroring how team ownership itself is
 // scoped (`teams.created_by_person_id`): the season-scoped roster table
 // (`memberships` in roster.ts) binds participants to one season, while a row
@@ -457,8 +431,9 @@ async function setSeasonLessonAgeBand(
       );
       if (seasonProof === undefined) return "forbidden" as const;
 
+      const band = input.lessonAgeBand;
       const written = {
-        lessonAgeBand: storedLessonAgeBand(input.lessonAgeBand),
+        lessonAgeBand: band === null ? null : JSON.stringify({ min: band.min, max: band.max }),
         updatedAt: new Date(clock()).toISOString(),
       };
       const changed = await guardedOrChanged(() =>
