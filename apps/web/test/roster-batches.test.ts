@@ -31,7 +31,6 @@ const [
   { default: config, services },
   { DEV_PERSONAS, ensureDevelopmentPersona },
   importLimits,
-  { eraseParticipant },
   { storedGuardianNameKey },
 ] = await Promise.all([
   import("./support/application").then((module) =>
@@ -44,7 +43,6 @@ const [
   ),
   import("../app/lib/server/identity"),
   import("../app/lib/server/roster-import"),
-  import("../app/lib/server/erasure"),
   import("../app/lib/server/people-identity"),
 ]);
 if (interference === undefined) throw new Error("The batch interference wrapper is not installed.");
@@ -75,6 +73,23 @@ async function clearState() {
 
 beforeEach(clearState);
 afterAll(clearState);
+
+/** Every row that names the child, deleted in foreign-key order as a child erase leaves it. */
+async function eraseChildRows(sql: SqlDatabase, participantId: string): Promise<void> {
+  const child = (await sql
+    .prepare("SELECT person_id FROM participants WHERE id = ?")
+    .get([participantId])) as { person_id: string };
+  for (const statement of [
+    "DELETE FROM invitation_delivery_outbox WHERE invitation_id IN (SELECT id FROM invitations WHERE participant_id = ?)",
+    "DELETE FROM invitations WHERE participant_id = ?",
+    "DELETE FROM memberships WHERE member_participant_id = ?",
+    "DELETE FROM guardian_relationships WHERE participant_id = ?",
+    "DELETE FROM participants WHERE id = ?",
+  ]) {
+    await sql.prepare(statement).run([participantId]);
+  }
+  await sql.prepare("DELETE FROM people WHERE id = ?").run([child.person_id]);
+}
 
 function json(response: { body: string }): unknown {
   return JSON.parse(response.body);
@@ -374,9 +389,7 @@ describe("attach guardian on one guarded batch", () => {
     const fixture = await buildFixture();
     const participantId = await addChild(fixture);
 
-    between.beforeNextBatch(GUARDED_BATCH, async () => {
-      await eraseParticipant(services.db, participantId);
-    });
+    between.beforeNextBatch(GUARDED_BATCH, (sql) => eraseChildRows(sql, participantId));
     const response = await attach(fixture.ownerCookie, participantId);
 
     expect(between.firedCount()).toBe(1);
