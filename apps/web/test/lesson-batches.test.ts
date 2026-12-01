@@ -46,8 +46,45 @@ if (quizItem === undefined) throw new Error("The vendored lesson has no quiz.");
 const { db: opened } = await openSqlite(":memory:");
 const between = batchInterference(opened);
 const batchParameterCounts: number[] = [];
+
+interface PendingRead {
+  readonly sqlFragment: string;
+  readonly write: (sql: SqlDatabase) => Promise<void>;
+}
+let pendingRead: PendingRead | undefined;
+let readsInterfered = 0;
+
+/** The next read whose SQL contains `sqlFragment` runs `write` right after it returns. */
+function afterNextRead(sqlFragment: string, write: PendingRead["write"]) {
+  pendingRead = { sqlFragment, write };
+}
+
+async function interfereAfterRead(text: string) {
+  const pending = pendingRead;
+  if (pending === undefined || !text.includes(pending.sqlFragment)) return;
+  pendingRead = undefined;
+  readsInterfered += 1;
+  await pending.write(opened);
+}
+
 const recorded: SqlDatabase = {
   ...between.sql,
+  prepare: (text) => {
+    const statement = between.sql.prepare(text);
+    return {
+      run: (params) => statement.run(params),
+      get: async (params) => {
+        const row = await statement.get(params);
+        await interfereAfterRead(text);
+        return row;
+      },
+      all: async (params) => {
+        const rows = await statement.all(params);
+        await interfereAfterRead(text);
+        return rows;
+      },
+    };
+  },
   batch: (statements) => {
     batchParameterCounts.push(...statements.map((statement) => statement.params.length));
     return between.sql.batch(statements);
@@ -78,6 +115,8 @@ const app: App = await createApp({
 async function clearState() {
   between.reset();
   batchParameterCounts.length = 0;
+  pendingRead = undefined;
+  readsInterfered = 0;
   await opened.exec(
     "DELETE FROM skill_events; DELETE FROM lesson_answers; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
@@ -178,6 +217,39 @@ const revokeGuardianMembership = run(
   "UPDATE adult_memberships SET status = 'revoked' WHERE person_id = ?",
   [GUARDIAN_ID],
 );
+
+const signOutEveryone = run("DELETE FROM lesto_sessions");
+
+function together(...writes: ((sql: SqlDatabase) => Promise<void>)[]) {
+  return async (sql: SqlDatabase) => {
+    for (const write of writes) await write(sql);
+  };
+}
+
+function eraseChild(participantId: string) {
+  return together(
+    run(
+      "DELETE FROM invitation_delivery_outbox WHERE invitation_id IN (SELECT id FROM invitations WHERE participant_id = ?)",
+      [participantId],
+    ),
+    run("DELETE FROM invitations WHERE participant_id = ?", [participantId]),
+    run("DELETE FROM memberships WHERE member_participant_id = ?", [participantId]),
+    run("DELETE FROM guardian_relationships WHERE participant_id = ?", [participantId]),
+    run("DELETE FROM participants WHERE id = ?", [participantId]),
+  );
+}
+
+const makeGuardianCoach = run("UPDATE adult_memberships SET role = 'coach' WHERE person_id = ?", [
+  GUARDIAN_ID,
+]);
+
+function insertSeason(teamId: string, id: string, startDate: string, lessonAgeBand: string | null) {
+  const stamp = new Date(NOW).toISOString();
+  return run(
+    "INSERT INTO seasons (id, team_id, label, start_date, end_date, time_zone, lesson_age_band, status, created_at, updated_at) VALUES (?, ?, ?, ?, '2026-12-01', 'UTC', ?, 'active', ?, ?)",
+    [id, teamId, id, startDate, lessonAgeBand, stamp, stamp],
+  );
+}
 
 async function count(table: string): Promise<number> {
   const row = (await opened.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get([])) as {
@@ -283,6 +355,100 @@ describe("lesson answers on one guarded batch", () => {
     expect(await count("lesson_answers")).toBe(1);
     expect(await count("skill_events")).toBe(1);
   });
+
+  it("writes nothing for a coach whose guardianship is revoked between the guardian and policy reads", async () => {
+    const fixture = await guardianOfCasey();
+    await makeGuardianCoach(opened);
+
+    afterNextRead("guardian_relationships", revokeGuardianship);
+    const response = await answerCorrectly(fixture);
+
+    expect(readsInterfered).toBe(1);
+    expect(response.status).toBe(404);
+    expect(json(response)).toEqual({ error: "participant not found" });
+    expect(await count("lesson_answers")).toBe(0);
+    expect(await count("skill_events")).toBe(0);
+  });
+
+  it("answers the lesson the read picks when the locale and binary orders of season ids differ", async () => {
+    const fixture = await guardianOfCasey();
+    await insertSeason(
+      fixture.teamId,
+      "season-A",
+      "2026-08-01",
+      AGE_BAND_WITHOUT_THE_EPISODE,
+    )(opened);
+    await insertSeason(fixture.teamId, "season_a", "2026-08-01", null)(opened);
+
+    const read = await app.handle("GET", `/api/teams/${fixture.teamId}/lessons/current`, {
+      headers: { cookie: fixture.guardianCookie },
+    });
+    const response = await answerCorrectly(fixture);
+
+    expect(read.status).toBe(200);
+    expect(response.status).toBe(200);
+    expect(await count("lesson_answers")).toBe(1);
+  });
+
+  it("writes nothing when a same-day season with a smaller id appears before the batch", async () => {
+    const fixture = await guardianOfCasey();
+
+    between.beforeNextBatch(
+      GUARDED_BATCH,
+      insertSeason(fixture.teamId, "season_0", "2026-09-01", AGE_BAND_WITHOUT_THE_EPISODE),
+    );
+    const response = await answerCorrectly(fixture);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(404);
+    expect(json(response)).toEqual({ error: "lesson not found" });
+    expect(await count("lesson_answers")).toBe(0);
+  });
+
+  it("dates the event in the new time zone when the season's time zone changes before the batch", async () => {
+    const fixture = await guardianOfCasey();
+
+    between.beforeNextBatch(
+      GUARDED_BATCH,
+      run("UPDATE seasons SET time_zone = 'Pacific/Kiritimati' WHERE id = ?", [fixture.seasonId]),
+    );
+    const response = await answerCorrectly(fixture);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(200);
+    const events = (await opened.prepare("SELECT event FROM skill_events").all([])) as {
+      event: string;
+    }[];
+    expect(events.map((row) => (JSON.parse(row.event) as { localDate: string }).localDate)).toEqual(
+      ["2026-10-27"],
+    );
+  });
+
+  it("writes nothing and answers the old 404 when the child is erased before the batch", async () => {
+    const fixture = await guardianOfCasey();
+
+    between.beforeNextBatch(GUARDED_BATCH, eraseChild(fixture.casey));
+    const response = await answerCorrectly(fixture);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(404);
+    expect(json(response)).toEqual({ error: "participant not found" });
+    expect(await count("lesson_answers")).toBe(0);
+    expect(await count("skill_events")).toBe(0);
+  });
+
+  it("answers 401 and writes nothing when the session ends while the evidence changes", async () => {
+    const fixture = await guardianOfCasey();
+
+    between.beforeNextBatch(GUARDED_BATCH, together(revokeGuardianship, signOutEveryone));
+    const response = await answerCorrectly(fixture);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(401);
+    expect(json(response)).toEqual({ error: "authentication required" });
+    expect(await count("lesson_answers")).toBe(0);
+    expect(await count("skill_events")).toBe(0);
+  });
 });
 
 describe("dev skill events on one guarded batch", () => {
@@ -377,6 +543,78 @@ describe("dev skill events on one guarded batch", () => {
     expect(json(response)).toEqual({ recorded: DEV_SKILL_EVENTS_MAX_BATCH, duplicates: 0 });
     expect(await count("skill_events")).toBe(DEV_SKILL_EVENTS_MAX_BATCH);
     expect(batchParameterCounts.length).toBeGreaterThan(2);
-    expect(Math.max(...batchParameterCounts)).toBeLessThan(D1_MAX_BOUND_PARAMETERS);
+    expect(Math.max(...batchParameterCounts)).toBeLessThanOrEqual(D1_MAX_BOUND_PARAMETERS);
+  });
+
+  it("writes nothing for a coach whose guardianship is revoked between the guardian and policy reads", async () => {
+    const fixture = await guardianOfCasey();
+    await makeGuardianCoach(opened);
+
+    afterNextRead("guardian_relationships", revokeGuardianship);
+    const response = await post(
+      fixture.guardianCookie,
+      seedPath(fixture),
+      drills(fixture.casey, 7),
+    );
+
+    expect(readsInterfered).toBe(1);
+    expect(response.status).toBe(404);
+    expect(json(response)).toEqual({ error: "participant not found" });
+    expect(await count("skill_events")).toBe(0);
+  });
+
+  it("writes nothing and answers the old 404 when the child is erased before the batch", async () => {
+    const fixture = await guardianOfCasey();
+
+    between.beforeNextBatch(GUARDED_BATCH, eraseChild(fixture.casey));
+    const response = await post(
+      fixture.guardianCookie,
+      seedPath(fixture),
+      drills(fixture.casey, 7),
+    );
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(404);
+    expect(json(response)).toEqual({ error: "participant not found" });
+    expect(await count("skill_events")).toBe(0);
+  });
+
+  it("answers the old 404, not 409, when access is revoked and an id is taken before the batch", async () => {
+    const fixture = await guardianOfCasey();
+    const events = drills(fixture.casey, 7);
+    const stamp = new Date(NOW).toISOString();
+
+    between.beforeNextBatch(
+      GUARDED_BATCH,
+      together(
+        revokeGuardianship,
+        run(
+          "INSERT INTO skill_events (id, participant_id, event, occurred_at, created_at) VALUES (?, ?, ?, ?, ?)",
+          [events[0]?.id, fixture.casey, JSON.stringify(events[0]), stamp, stamp],
+        ),
+      ),
+    );
+    const response = await post(fixture.guardianCookie, seedPath(fixture), events);
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(404);
+    expect(json(response)).toEqual({ error: "participant not found" });
+    expect(await count("skill_events")).toBe(1);
+  });
+
+  it("answers 401 and writes nothing when the session ends while the evidence changes", async () => {
+    const fixture = await guardianOfCasey();
+
+    between.beforeNextBatch(GUARDED_BATCH, together(revokeGuardianship, signOutEveryone));
+    const response = await post(
+      fixture.guardianCookie,
+      seedPath(fixture),
+      drills(fixture.casey, 7),
+    );
+
+    expect(between.firedCount()).toBe(1);
+    expect(response.status).toBe(401);
+    expect(json(response)).toEqual({ error: "authentication required" });
+    expect(await count("skill_events")).toBe(0);
   });
 });

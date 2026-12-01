@@ -13,6 +13,7 @@ import type { Db, InferRow } from "@lesto/db";
 import type { MigrationEntry } from "@lesto/migrate";
 import type { Context, Lesto } from "@lesto/web";
 import {
+  evaluatePolicy,
   lessonAnswerInputSchema,
   lessonAnswerRecordSchema,
   lessonCompleted,
@@ -33,13 +34,13 @@ import type {
 
 import type { Clock, SessionService as Sessions } from "../lib/server/application-contracts";
 import {
-  authorizedTeamOperationProof,
+  authorizationContext,
   authorizeTeamOperation,
   proofGuard,
   rowUnchanged,
   runGuardedBatch,
 } from "../lib/server/authorization";
-import type { EvidenceProof } from "../lib/server/authorization";
+import type { EvidenceProof, SqlGuard } from "../lib/server/authorization";
 import { isValidTimeZone } from "../lib/server/event-time";
 import { EVIDENCE_CHANGED, guardedOrChanged, retryGuardedWrite } from "../lib/server/guarded-retry";
 import { authenticatedAdult, people } from "../lib/server/identity";
@@ -47,6 +48,7 @@ import type { AdultIdentity } from "../lib/server/identity";
 import { guardianRelationships, memberships, participants } from "../lib/server/roster";
 import { requestTeamScope, seasonLessonAgeBand, seasons, teamAccess } from "../lib/server/teams";
 import type { TeamScope } from "../lib/server/teams";
+import { isForeignKeyViolation } from "../lib/server/unique-violation";
 import { checkPassedInsert } from "../skills/skill-events";
 import type { LessonCatalog } from "./catalog";
 
@@ -134,17 +136,22 @@ const ACTIVE_SEASON = "active";
 
 type SeasonRow = InferRow<typeof seasons>;
 
-export async function currentSeason(tx: Db, teamId: string) {
+/** The team's active seasons, the current one first. */
+async function activeSeasons(tx: Db, teamId: string): Promise<SeasonRow[]> {
   const rows = await tx
     .select()
     .from(seasons)
     .where(and(eq(seasons.teamId, teamId), eq(seasons.status, ACTIVE_SEASON)))
     .all();
-  rows.sort(
+  return rows.toSorted(
     (left, right) =>
       left.startDate.localeCompare(right.startDate) || left.id.localeCompare(right.id),
   );
-  return rows[0];
+}
+
+export async function currentSeason(tx: Db, teamId: string) {
+  const [current] = await activeSeasons(tx, teamId);
+  return current;
 }
 
 export function seasonTimeZone(season: { readonly timeZone: string } | undefined): string {
@@ -154,7 +161,7 @@ export function seasonTimeZone(season: { readonly timeZone: string } | undefined
 interface CurrentTeamLesson {
   readonly lesson: Lesson;
   readonly timeZone: string;
-  readonly season: SeasonRow | undefined;
+  readonly activeSeasons: readonly SeasonRow[];
 }
 
 async function currentTeamLesson(
@@ -163,7 +170,8 @@ async function currentTeamLesson(
   tx: Db,
   teamId: string,
 ): Promise<CurrentTeamLesson | undefined> {
-  const season = await currentSeason(tx, teamId);
+  const active = await activeSeasons(tx, teamId);
+  const [season] = active;
   const timeZone = seasonTimeZone(season);
   const lesson = selectLessonOfTheWeek(
     lessons,
@@ -171,36 +179,43 @@ async function currentTeamLesson(
     services.clock(),
     timeZone,
   );
-  return lesson === undefined ? undefined : { lesson, timeZone, season };
+  return lesson === undefined ? undefined : { lesson, timeZone, activeSeasons: active };
+}
+
+/** No active season of the team outside `ids`. */
+function noOtherActiveSeason(teamId: string, ids: readonly string[]): SqlGuard {
+  const outsideIds =
+    ids.length === 0 ? "" : ` AND seasons.id NOT IN (${ids.map(() => "?").join(", ")})`;
+  return {
+    sql: `NOT EXISTS (SELECT 1 FROM seasons WHERE seasons.team_id = ? AND seasons.status = ?${outsideIds})`,
+    params: [teamId, ACTIVE_SEASON, ...ids],
+  };
 }
 
 /**
- * Holds while `currentSeason` would still pick `season` with the band and
- * time zone the lesson was chosen from: that row unchanged and no active
- * season of the team sorting before it, or still no active season at all.
+ * Holds while the team's active seasons are exactly the rows the lesson was
+ * chosen from, with the same start dates, and the current one keeps its band
+ * and time zone. It compares no ids by order, so it agrees with the JS sort
+ * on every database collation.
  */
-function currentSeasonUnchanged(teamId: string, season: SeasonRow | undefined): EvidenceProof {
-  if (season === undefined) {
-    return [
-      {
-        sql: "NOT EXISTS (SELECT 1 FROM seasons WHERE seasons.team_id = ? AND seasons.status = ?)",
-        params: [teamId, ACTIVE_SEASON],
-      },
-    ];
-  }
+function currentSeasonUnchanged(teamId: string, active: readonly SeasonRow[]): EvidenceProof {
+  const [current] = active;
   return [
-    rowUnchanged("seasons", {
-      id: season.id,
-      team_id: season.teamId,
-      status: season.status,
-      start_date: season.startDate,
-      time_zone: season.timeZone,
-      lesson_age_band: season.lessonAgeBand,
-    }),
-    {
-      sql: "NOT EXISTS (SELECT 1 FROM seasons WHERE seasons.team_id = ? AND seasons.status = ? AND (seasons.start_date < ? OR (seasons.start_date = ? AND seasons.id < ?)))",
-      params: [teamId, ACTIVE_SEASON, season.startDate, season.startDate, season.id],
-    },
+    noOtherActiveSeason(
+      teamId,
+      active.map((season) => season.id),
+    ),
+    ...active.map((season) =>
+      rowUnchanged("seasons", {
+        id: season.id,
+        team_id: season.teamId,
+        status: season.status,
+        start_date: season.startDate,
+        ...(season === current
+          ? { time_zone: season.timeZone, lesson_age_band: season.lessonAgeBand }
+          : {}),
+      }),
+    ),
   ];
 }
 
@@ -243,10 +258,14 @@ export async function isManagingGuardian(tx: Db, personId: string, participantId
   );
 }
 
+const PARTICIPANT_MANAGE = "participant.manage";
+
 /**
- * The evidence proof behind `participant.manage` on this child: the guardian
- * edges, the child, the roster row and season, and the actor's team evidence.
- * Undefined when the actor may not manage the child on this team.
+ * The evidence proof behind a guardian's `participant.manage` on this child:
+ * the guardian edges, the child, the roster row and season, and the actor's
+ * team evidence. The guardian check and the policy read one snapshot, so the
+ * proof pins the edge that made the actor a managing guardian. Undefined when
+ * the actor is not a managing guardian allowed to manage the child here.
  */
 export async function participantManageProof(
   db: Db,
@@ -255,15 +274,23 @@ export async function participantManageProof(
   participantId: string,
 ): Promise<EvidenceProof | undefined> {
   const { teamId, organizationId } = scope;
-  if (!(await isManagingGuardian(db, personId, participantId))) return undefined;
   for (const seasonId of await rosteredSeasonIds(db, teamId, participantId)) {
-    const proof = await authorizedTeamOperationProof(db, personId, "participant.manage", {
+    const evidence = await authorizationContext(db, personId, {
       teamId,
       seasonId,
       participantId,
       organizationId,
     });
-    if (proof !== undefined) return proof;
+    if (evidence === undefined) continue;
+    const managingGuardian = evidence.context.guardianRelationships.some((edge) =>
+      edge.permissions.includes(PARTICIPANT_MANAGE),
+    );
+    if (
+      managingGuardian &&
+      evaluatePolicy(evidence.actor, PARTICIPANT_MANAGE, evidence.context).allowed
+    ) {
+      return evidence.proof;
+    }
   }
   return undefined;
 }
@@ -469,6 +496,10 @@ WHERE NOT (lesson_answers.outcome = 'correct' AND excluded.outcome = 'try_again'
 
 type RecordedLessonAnswer = { answer: LessonAnswerRecord; feedback: string };
 
+/** The answer's writes run before the guard, so a child erased in between fails a foreign key first. */
+const childErased = (error: unknown) =>
+  isForeignKeyViolation(error, ["lesson_answers", "skill_events"]);
+
 async function recordLessonAnswerOnce(
   services: LessonServices,
   lessons: readonly Lesson[],
@@ -481,7 +512,7 @@ async function recordLessonAnswerOnce(
   if (access === undefined) return teamNotFound;
   const current = await currentTeamLesson(services, lessons, db, access.team.id);
   if (current === undefined) return lessonNotFound;
-  const { lesson, timeZone, season } = current;
+  const { lesson, timeZone, activeSeasons: seasonsRead } = current;
   const item = lesson.quiz.find((candidate) => candidate.id === input.quizId);
   if (item === undefined) return { ok: false, status: 404, error: "quiz item not found" };
   if (input.answer >= item.choices.length) {
@@ -519,7 +550,11 @@ async function recordLessonAnswerOnce(
   const changed = await guardedOrChanged(async () => {
     const [, rows] = await runGuardedBatch(
       db,
-      proofGuard(access.proof, participantProof, currentSeasonUnchanged(access.team.id, season)),
+      proofGuard(
+        access.proof,
+        participantProof,
+        currentSeasonUnchanged(access.team.id, seasonsRead),
+      ),
       [
         rawChanges(upsertLessonAnswerSql, [
           `lesson_answer_${crypto.randomUUID()}`,
@@ -538,7 +573,7 @@ async function recordLessonAnswerOnce(
       ],
     );
     [stored] = rows;
-  });
+  }, childErased);
   if (changed !== undefined) return changed;
   if (stored === undefined) throw new Error("Lesson answer disappeared during write.");
   const answer = projectAnswer(stored);

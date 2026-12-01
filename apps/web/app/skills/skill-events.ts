@@ -211,10 +211,9 @@ export async function planSkillEvents(
 }
 
 export const D1_MAX_BOUND_PARAMETERS = 100;
-const SKILL_EVENT_PARAMETER_BUDGET = D1_MAX_BOUND_PARAMETERS - 1;
 const SKILL_EVENT_INSERT_COLUMNS = ["id", "participant_id", "event", "occurred_at", "created_at"];
 export const SKILL_EVENT_ROWS_PER_STATEMENT = Math.floor(
-  SKILL_EVENT_PARAMETER_BUDGET / SKILL_EVENT_INSERT_COLUMNS.length,
+  D1_MAX_BOUND_PARAMETERS / SKILL_EVENT_INSERT_COLUMNS.length,
 );
 
 /** The primary key a racing insert of the same event id trips. */

@@ -9,7 +9,7 @@ import { EVIDENCE_CHANGED, retryGuardedWrite } from "../lib/server/guarded-retry
 import { authenticatedAdult } from "../lib/server/identity";
 import { requestTeamScope, teamAccess } from "../lib/server/teams";
 import type { TeamScope } from "../lib/server/teams";
-import { isUniqueViolation } from "../lib/server/unique-violation";
+import { isForeignKeyViolation, isUniqueViolation } from "../lib/server/unique-violation";
 import { participantManageProof } from "../lessons/lessons";
 import {
   firstTakenIndex,
@@ -86,11 +86,20 @@ type SeedOutcome =
 const lostInsertRace = (error: unknown) =>
   isUniqueViolation(error, SKILL_EVENTS_PRIMARY_KEY.table, SKILL_EVENTS_PRIMARY_KEY.index);
 
+const childErased = (error: unknown) =>
+  isForeignKeyViolation(error, [SKILL_EVENTS_PRIMARY_KEY.table]);
+
+/** The event a lost insert race took, kept so the re-authorized attempt answers its 409. */
+interface InsertRace {
+  takenIndex: number | undefined;
+}
+
 async function seedOnce(
   c: Context<typeof DEV_SKILL_EVENTS_PATH>,
   options: DevSkillEventOptions,
   scope: TeamScope,
   personId: string,
+  race: InsertRace,
 ): Promise<SeedOutcome | typeof EVIDENCE_CHANGED> {
   const { db } = options;
   const participantId = c.param("participantId");
@@ -98,6 +107,7 @@ async function seedOnce(
   if (access === undefined) return { kind: "team_not_found" };
   const participantProof = await participantManageProof(db, personId, scope, participantId);
   if (participantProof === undefined) return { kind: "participant_not_found" };
+  if (race.takenIndex !== undefined) return { kind: "conflict", index: race.takenIndex };
   const nowMs = options.clock();
   const batch = parseDevSkillEventBatch(c.req.body, participantId, nowMs);
   if (!batch.ok) return { kind: "invalid", error: batch.error };
@@ -116,10 +126,10 @@ async function seedOnce(
       skillEventInserts(participantId, plan.fresh, nowMs),
     );
   } catch (error) {
-    if (error instanceof EvidenceChangedError) return EVIDENCE_CHANGED;
+    if (error instanceof EvidenceChangedError || childErased(error)) return EVIDENCE_CHANGED;
     if (!lostInsertRace(error)) throw error;
-    const taken = await firstTakenIndex(db, plan.fresh);
-    return taken === undefined ? EVIDENCE_CHANGED : { kind: "conflict", index: taken };
+    race.takenIndex = await firstTakenIndex(db, plan.fresh);
+    return EVIDENCE_CHANGED;
   }
   return recorded;
 }
@@ -132,10 +142,11 @@ async function seedSkillEvents(
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json({ error: "authentication required" }, 401);
   const scope = await requestTeamScope(db, c, c.param("teamId"));
+  const race: InsertRace = { takenIndex: undefined };
   const result = await retryGuardedWrite(
     identity,
     () => authenticatedAdult(db, sessions, c.header("cookie")),
-    (actor) => seedOnce(c, options, scope, actor.person.id),
+    (actor) => seedOnce(c, options, scope, actor.person.id, race),
   );
   if (!result.done) {
     return result.kind === "unauthenticated"
