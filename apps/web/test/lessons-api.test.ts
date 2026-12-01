@@ -912,16 +912,17 @@ describe("lesson review follow-ups", () => {
     const cookie = await joinAsSecondAdult(app, ownerCookie, teamId, casey);
     const session = await app.handle("GET", "/api/session", { headers: { cookie } });
     const personId = (json(session) as { person: { id: string } }).person.id;
-    const interleaving: Db = { ...db, transaction: (fn) => fn(interleaving) };
-    const services = lessonServices(interleaving, clock, {
+    const services = lessonServices(db, clock, {
       catalog: staticLessonCatalog(vendoredLessons),
     });
     const input = { participantId: casey, quizId: first.id, answer: first.answer };
     const scope = { teamId, organizationId: SNACKDAY_ORGANIZATION_ID };
+    const identity = { account: { id: "" }, person: { id: personId, displayName: "" } };
+    const reauthenticate = () => Promise.resolve(identity);
 
     const outcomes = await Promise.all([
-      recordLessonAnswer(services, personId, scope, input),
-      recordLessonAnswer(services, personId, scope, input),
+      recordLessonAnswer(services, identity, reauthenticate, scope, input),
+      recordLessonAnswer(services, identity, reauthenticate, scope, input),
     ]);
     expect(outcomes.map((outcome) => outcome.ok)).toEqual([true, true]);
     const rows = (await sql

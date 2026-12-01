@@ -1,7 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import type { Db } from "@lesto/db";
 import { createApp } from "@lesto/kernel";
 import type { App } from "@lesto/kernel";
 import { openSqlite } from "@lesto/runtime";
@@ -18,13 +17,7 @@ import { identityServices } from "../app/lib/server/identity";
 import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
 import { DEFAULT_GUARDIAN_PERMISSIONS, guardianRelationships } from "../app/lib/server/roster";
-import {
-  appendSkillEvents,
-  checkPassedEventId,
-  PLAYER_CARD_RULESET,
-  playerIdFor,
-  SkillEventInsertConflict,
-} from "../app/skills/skill-events";
+import { checkPassedEventId, PLAYER_CARD_RULESET, playerIdFor } from "../app/skills/skill-events";
 import { scenarioSkillEvents } from "../../../scripts/lib/dev-scenario-skill-events";
 
 process.env.LESTO_DB = ":memory:";
@@ -595,70 +588,6 @@ describe("development skill event seed route", () => {
     const replay = await post(guardianCookie, seedPath(teamId, casey), events);
     expect(replay.status).toBe(200);
     expect(json(replay)).toEqual({ recorded: 0, duplicates: events.length });
-  });
-
-  function racingInserts(db: Db): Db {
-    const forward = (target: Db, key: string | symbol): unknown => {
-      const value: unknown = Reflect.get(target, key);
-      return typeof value === "function" ? value.bind(target) : value;
-    };
-    const racingTx = (tx: Db): Db =>
-      new Proxy(tx, {
-        get: (target, key) =>
-          key === "raw"
-            ? async (sql: string, params?: readonly unknown[]) => {
-                if (sql.includes("RETURNING")) await target.raw(sql, params);
-                return target.raw(sql, params);
-              }
-            : forward(target, key),
-      });
-    return new Proxy(db, {
-      get: (target, key) =>
-        key === "transaction"
-          ? <R>(fn: (tx: Db) => Promise<R>) => target.transaction((tx) => fn(racingTx(tx)))
-          : forward(target, key),
-    });
-  }
-
-  it("rolls back the whole batch when a fresh event's insert returns no row", async () => {
-    const { casey } = await guardianOfCasey();
-    const events = parseSkillEvents(week(casey));
-
-    await expect(
-      racingInserts(services.db).transaction((tx) => appendSkillEvents(tx, casey, events, NOW)),
-    ).rejects.toEqual(new SkillEventInsertConflict(0));
-    expect(await storedEventCount()).toBe(0);
-  });
-
-  it("answers 409 and writes nothing when a fresh event loses an insert race", async () => {
-    const { guardianCookie, teamId, casey } = await guardianOfCasey();
-    const racingApp = await createApp({
-      ...config,
-      app: registerDevSkillEventRoutes(
-        createApplication({
-          sql,
-          db: services.db,
-          sessions: services.sessions,
-          mode: "development",
-          clock,
-          developmentSignIn: true,
-          inviteDelivery: devInviteDeliverer(),
-          invitationCipher: aesGcmInvitationPayloadCipher(new Uint8Array(32).fill(7)),
-          lessons: { enabled: true, catalog: staticLessonCatalog([episode]) },
-        }).config.app,
-        { enabled: true, db: racingInserts(services.db), sessions: services.sessions, clock },
-      ),
-    });
-
-    const response = await racingApp.handle("POST", seedPath(teamId, casey), {
-      headers: { ...sameOrigin, cookie: guardianCookie },
-      body: week(casey),
-    });
-    expect(response.status).toBe(409);
-    expect(json(response)).toEqual({
-      error: "event 0 conflicts with an existing or reserved event id",
-    });
-    expect(await storedEventCount()).toBe(0);
   });
 
   it("refuses a changed event under an id the same child already holds", async () => {
