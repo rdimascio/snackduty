@@ -41,9 +41,12 @@ import type { Db } from "@lesto/db";
 import type { MigrationEntry } from "@lesto/migrate";
 import type { Context, Lesto } from "@lesto/web";
 
+import { proofGuard, rowUnchanged, runGuardedBatch } from "./authorization";
 import { generateBearerToken, hashBearerToken } from "./bearer-tokens";
 import { eventOccurrences, eventSeries } from "./events";
+import { guardedOrChanged, retryGuardedWrite } from "./guarded-retry";
 import { authenticatedAdult, people } from "./identity";
+import { isUniqueViolation } from "./unique-violation";
 import { icsCalendarText } from "./ics";
 import type { IcsEvent } from "./ics";
 import { readableActiveTeam, requestTeamScope, teamAccess, teams } from "./teams";
@@ -78,6 +81,38 @@ export const createCalendarFeeds: MigrationEntry = {
     },
   },
 };
+
+const CALENDAR_FEED_TOKENS_TABLE = "calendar_feed_tokens";
+const ACTIVE_FEED = "active";
+const REVOKED_FEED = "revoked";
+export const CALENDAR_FEED_ONE_ACTIVE_INDEX = "calendar_feed_tokens_one_active_idx";
+
+/**
+ * One live feed per adult per team, held by a partial UNIQUE index. Rows a
+ * race left active beside a newer one are revoked first, so the index can be
+ * built; the newest stays live.
+ */
+export const addCalendarFeedOneActiveIndex: MigrationEntry = {
+  version: "024_add_calendar_feed_one_active_index",
+  migration: {
+    up: async (schema) => {
+      await schema.execute(
+        `UPDATE ${CALENDAR_FEED_TOKENS_TABLE} SET status = '${REVOKED_FEED}' WHERE status = '${ACTIVE_FEED}' AND EXISTS (SELECT 1 FROM ${CALENDAR_FEED_TOKENS_TABLE} newer WHERE newer.team_id = ${CALENDAR_FEED_TOKENS_TABLE}.team_id AND newer.person_id = ${CALENDAR_FEED_TOKENS_TABLE}.person_id AND newer.status = '${ACTIVE_FEED}' AND (newer.updated_at > ${CALENDAR_FEED_TOKENS_TABLE}.updated_at OR (newer.updated_at = ${CALENDAR_FEED_TOKENS_TABLE}.updated_at AND newer.id > ${CALENDAR_FEED_TOKENS_TABLE}.id)))`,
+      );
+      await schema.execute(
+        `CREATE UNIQUE INDEX ${CALENDAR_FEED_ONE_ACTIVE_INDEX} ON ${CALENDAR_FEED_TOKENS_TABLE} (team_id, person_id) WHERE status = '${ACTIVE_FEED}'`,
+      );
+    },
+    down: async (schema) => {
+      await schema.execute(`DROP INDEX ${CALENDAR_FEED_ONE_ACTIVE_INDEX}`);
+    },
+  },
+};
+
+/** A mint that raced another mint for the same adult and team; the batch wrote nothing. */
+function isSecondActiveFeed(error: unknown): boolean {
+  return isUniqueViolation(error, CALENDAR_FEED_TOKENS_TABLE, CALENDAR_FEED_ONE_ACTIVE_INDEX);
+}
 
 /**
  * The feed link shape — the ONE sanctioned request-line credential, because
@@ -132,39 +167,59 @@ async function mintCalendarFeed(
   const token = generateBearerToken();
   const tokenHash = await hashBearerToken(token);
   const scope = await requestTeamScope(db, c, c.param("teamId"));
-  const outcome = await db.transaction(async (tx) => {
-    const team = await readableActiveTeam(tx, scope, identity.person.id);
-    if (team === undefined) return null;
+  const result = await retryGuardedWrite(
+    identity,
+    () => authenticatedAdult(db, sessions, c.header("cookie")),
+    async (actor) => {
+      const access = await teamAccess(db, scope, actor.person.id);
+      if (access === undefined) return null;
 
-    const now = new Date(clock()).toISOString();
-    const existing = await activeFeedRow(tx, team.id, identity.person.id);
-    if (existing === undefined) {
-      await tx
-        .insert(calendarFeedTokens)
-        .values({
-          id: `calendar_feed_${crypto.randomUUID()}`,
-          teamId: team.id,
-          personId: identity.person.id,
-          tokenHash,
-          status: "active",
-          createdAt: now,
-          updatedAt: now,
-        })
-        .run();
-      return { created: true };
-    }
+      const now = new Date(clock()).toISOString();
+      const existing = await activeFeedRow(db, access.team.id, actor.person.id);
+      const liveFeedId = existing?.id ?? `calendar_feed_${crypto.randomUUID()}`;
+      const write =
+        existing === undefined
+          ? db.insert(calendarFeedTokens).values({
+              id: liveFeedId,
+              teamId: access.team.id,
+              personId: actor.person.id,
+              tokenHash,
+              status: ACTIVE_FEED,
+              createdAt: now,
+              updatedAt: now,
+            })
+          : db
+              .update(calendarFeedTokens)
+              .set({ tokenHash, updatedAt: now })
+              .where(
+                and(
+                  eq(calendarFeedTokens.id, existing.id),
+                  eq(calendarFeedTokens.status, ACTIVE_FEED),
+                ),
+              );
+      const liveFeed = rowUnchanged(CALENDAR_FEED_TOKENS_TABLE, {
+        id: liveFeedId,
+        team_id: access.team.id,
+        person_id: actor.person.id,
+        token_hash: tokenHash,
+        status: ACTIVE_FEED,
+      });
+      const changed = await guardedOrChanged(
+        () => runGuardedBatch(db, proofGuard(access.proof, [liveFeed]), [write]),
+        isSecondActiveFeed,
+      );
+      return changed ?? { created: existing === undefined };
+    },
+  );
 
-    await tx
-      .update(calendarFeedTokens)
-      .set({ tokenHash, updatedAt: now })
-      .where(eq(calendarFeedTokens.id, existing.id))
-      .run();
-    return { created: false };
-  });
+  if (!result.done) {
+    return result.kind === "unauthenticated"
+      ? c.json(unauthorized, 401)
+      : c.json(teamNotFound, 404);
+  }
+  if (result.value === null) return c.json(teamNotFound, 404);
 
-  if (outcome === null) return c.json(teamNotFound, 404);
-
-  return c.json({ feed: { url: calendarFeedPath(token) } }, outcome.created ? 201 : 200);
+  return c.json({ feed: { url: calendarFeedPath(token) } }, result.value.created ? 201 : 200);
 }
 
 /** Kill the feed with NO replacement; already-dead is an idempotent success. */
@@ -178,23 +233,37 @@ async function revokeCalendarFeed(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const scope = await requestTeamScope(db, c, c.param("teamId"));
-  const outcome = await db.transaction(async (tx) => {
-    const team = await readableActiveTeam(tx, scope, identity.person.id);
-    if (team === undefined) return null;
+  const result = await retryGuardedWrite(
+    identity,
+    () => authenticatedAdult(db, sessions, c.header("cookie")),
+    async (actor) => {
+      const access = await teamAccess(db, scope, actor.person.id);
+      if (access === undefined) return null;
 
-    const existing = await activeFeedRow(tx, team.id, identity.person.id);
-    if (existing !== undefined) {
-      await tx
-        .update(calendarFeedTokens)
-        .set({ status: "revoked", updatedAt: new Date(clock()).toISOString() })
-        .where(eq(calendarFeedTokens.id, existing.id))
-        .run();
-    }
+      const changed = await guardedOrChanged(() =>
+        runGuardedBatch(db, proofGuard(access.proof), [
+          db
+            .update(calendarFeedTokens)
+            .set({ status: REVOKED_FEED, updatedAt: new Date(clock()).toISOString() })
+            .where(
+              and(
+                eq(calendarFeedTokens.teamId, access.team.id),
+                eq(calendarFeedTokens.personId, actor.person.id),
+                eq(calendarFeedTokens.status, ACTIVE_FEED),
+              ),
+            ),
+        ]),
+      );
+      return changed ?? { revoked: true };
+    },
+  );
 
-    return { revoked: true };
-  });
-
-  if (outcome === null) return c.json(teamNotFound, 404);
+  if (!result.done) {
+    return result.kind === "unauthenticated"
+      ? c.json(unauthorized, 401)
+      : c.json(teamNotFound, 404);
+  }
+  if (result.value === null) return c.json(teamNotFound, 404);
 
   return c.json({ feed: { status: "revoked" } });
 }

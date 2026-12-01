@@ -1,7 +1,7 @@
 import type { Clock } from "./application-contracts";
 import type { SessionService as Sessions } from "./application-contracts";
 import { and, createTableSql, defineTable, dropTableSql, eq, inList, text } from "@lesto/db";
-import type { Db, InferRow } from "@lesto/db";
+import type { BatchQuery, Db, InferRow } from "@lesto/db";
 import type { MigrationEntry } from "@lesto/migrate";
 import type { Context, Lesto } from "@lesto/web";
 import {
@@ -17,7 +17,17 @@ import type { AgeBand, Season } from "@snackday/domain";
 import { z } from "zod";
 
 import { accounts, authenticatedAdult, people } from "./identity";
-import { authorizationContext, authorizeTeamOperation } from "./authorization";
+import {
+  abortUnless,
+  actorOrganizationEvidence,
+  authorizationContext,
+  authorizedTeamOperationProof,
+  proofGuard,
+  rowUnchanged,
+  runGuardedBatch,
+} from "./authorization";
+import type { SqlGuard } from "./authorization";
+import { guardedOrChanged, retryGuardedWrite } from "./guarded-retry";
 import { organizations } from "./organizations";
 import { requestOrganizationId } from "../../tenant/tenant";
 import type { HostHeaderSource } from "../../tenant/tenant";
@@ -122,28 +132,6 @@ export function projectSeason(row: SeasonRow): Season {
   const { lessonAgeBand: _stored, ...season } = row;
   const band = seasonLessonAgeBand(row);
   return seasonSchema.parse(band === undefined ? season : { ...season, lessonAgeBand: band });
-}
-
-export async function writeSeasonLessonAgeBand(
-  tx: Db,
-  seasonId: string,
-  band: AgeBand | null,
-  clock: Clock,
-): Promise<Season | undefined> {
-  await tx
-    .update(seasons)
-    .set({
-      lessonAgeBand: band === null ? null : JSON.stringify({ min: band.min, max: band.max }),
-      updatedAt: new Date(clock()).toISOString(),
-    })
-    .where(and(eq(seasons.id, seasonId), eq(seasons.status, "active")))
-    .run();
-  const row = await tx
-    .select()
-    .from(seasons)
-    .where(and(eq(seasons.id, seasonId), eq(seasons.status, "active")))
-    .get();
-  return row === undefined ? undefined : projectSeason(row);
 }
 
 // Adult team membership is TEAM-scoped, mirroring how team ownership itself is
@@ -289,27 +277,40 @@ export function projectTeam(row: {
   });
 }
 
+const organizationNotFound = { error: "organization not found" } as const;
+
 async function createTeam(c: Context<"/api/teams">, db: Db, sessions: Sessions, clock: Clock) {
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const input = c.valid(createTeamInputSchema);
-  const now = new Date(clock()).toISOString();
-  const row = await db
-    .insert(teams)
-    .values({
-      id: `team_${crypto.randomUUID()}`,
-      name: input.name,
-      status: "active",
-      createdByPersonId: identity.person.id,
-      createdAt: now,
-      updatedAt: now,
-      organizationId: await requestOrganizationId(db, c),
-    })
-    .returning()
-    .get();
+  const organizationId = await requestOrganizationId(db, c);
+  const outcome = await retryGuardedWrite(
+    identity,
+    () => authenticatedAdult(db, sessions, c.header("cookie")),
+    async (actor) => {
+      const evidence = await actorOrganizationEvidence(db, actor.person.id, organizationId);
+      if (!evidence.ok) return evidence.refusal;
+      const now = new Date(clock()).toISOString();
+      const row = {
+        id: `team_${crypto.randomUUID()}`,
+        name: input.name,
+        status: "active",
+        createdByPersonId: actor.person.id,
+        createdAt: now,
+        updatedAt: now,
+        organizationId,
+      };
+      const changed = await guardedOrChanged(() =>
+        runGuardedBatch(db, proofGuard(evidence.proof), [db.insert(teams).values(row)]),
+      );
+      return changed ?? row;
+    },
+  );
 
-  return c.json({ team: projectTeam(row) }, 201);
+  if (!outcome.done || outcome.value === "actor_inactive") return c.json(unauthorized, 401);
+  if (outcome.value === "organization_inactive") return c.json(organizationNotFound, 404);
+  return c.json({ team: projectTeam(outcome.value) }, 201);
 }
 
 async function createSeason(
@@ -323,31 +324,39 @@ async function createSeason(
 
   const input = c.valid(createSeasonInputSchema);
   const scope = await requestTeamScope(db, c, c.param("teamId"));
-  const season = await db.transaction(async (tx) => {
-    const team = await manageableActiveTeam(tx, scope, identity.person.id);
-    if (team === undefined) return null;
+  const outcome = await retryGuardedWrite(
+    identity,
+    () => authenticatedAdult(db, sessions, c.header("cookie")),
+    async (actor) => {
+      const access = await teamAccess(db, scope, actor.person.id);
+      if (access === undefined || !access.capabilities.manage) return "no-team" as const;
 
-    const now = new Date(clock()).toISOString();
-    const row = await tx
-      .insert(seasons)
-      .values({
+      const now = new Date(clock()).toISOString();
+      const row: SeasonRow = {
         id: `season_${crypto.randomUUID()}`,
-        teamId: team.id,
+        teamId: access.team.id,
         label: input.label,
         startDate: input.startDate,
         endDate: input.endDate,
         timeZone: input.timeZone,
+        lessonAgeBand: null,
         status: "active",
         createdAt: now,
         updatedAt: now,
-      })
-      .returning()
-      .get();
+      };
+      const changed = await guardedOrChanged(() =>
+        runGuardedBatch(db, proofGuard(access.proof), [db.insert(seasons).values(row)]),
+      );
+      return changed ?? projectSeason(row);
+    },
+  );
 
-    return projectSeason(row);
-  });
-
-  return season === null ? c.json(notFound, 404) : c.json({ season }, 201);
+  if (!outcome.done) {
+    return outcome.kind === "unauthenticated" ? c.json(unauthorized, 401) : c.json(notFound, 404);
+  }
+  return outcome.value === "no-team"
+    ? c.json(notFound, 404)
+    : c.json({ season: outcome.value }, 201);
 }
 
 async function readTeam(c: Context<"/api/teams/:teamId">, db: Db, sessions: Sessions) {
@@ -392,41 +401,104 @@ async function setSeasonLessonAgeBand(
 
   const input = c.valid(seasonLessonAgeBandInputSchema);
   const scope = await requestTeamScope(db, c, c.param("teamId"));
-  const outcome = await db.transaction(async (tx) => {
-    const team = await readableActiveTeam(tx, scope, identity.person.id);
-    if (team === undefined) return "no-team" as const;
-    const season = await tx
-      .select()
-      .from(seasons)
-      .where(
-        and(
-          eq(seasons.id, c.param("seasonId")),
-          eq(seasons.teamId, team.id),
-          eq(seasons.status, "active"),
-        ),
-      )
-      .get();
-    if (season === undefined) return "no-season" as const;
-    const permitted = await authorizeTeamOperation(
-      tx,
-      identity.person.id,
-      "season.lessons.manage",
-      {
-        teamId: team.id,
-        seasonId: season.id,
-        organizationId: scope.organizationId,
-      },
-    );
-    if (!permitted) return "forbidden" as const;
-    return (
-      (await writeSeasonLessonAgeBand(tx, season.id, input.lessonAgeBand, clock)) ?? "no-season"
-    );
-  });
+  const result = await retryGuardedWrite(
+    identity,
+    () => authenticatedAdult(db, sessions, c.header("cookie")),
+    async (actor) => {
+      const access = await teamAccess(db, scope, actor.person.id);
+      if (access === undefined) return "no-team" as const;
+      const season = await db
+        .select()
+        .from(seasons)
+        .where(
+          and(
+            eq(seasons.id, c.param("seasonId")),
+            eq(seasons.teamId, access.team.id),
+            eq(seasons.status, "active"),
+          ),
+        )
+        .get();
+      if (season === undefined) return "no-season" as const;
+      const seasonProof = await authorizedTeamOperationProof(
+        db,
+        actor.person.id,
+        "season.lessons.manage",
+        {
+          teamId: access.team.id,
+          seasonId: season.id,
+          organizationId: scope.organizationId,
+        },
+      );
+      if (seasonProof === undefined) return "forbidden" as const;
 
+      const band = input.lessonAgeBand;
+      const written = {
+        lessonAgeBand: band === null ? null : JSON.stringify({ min: band.min, max: band.max }),
+        updatedAt: new Date(clock()).toISOString(),
+      };
+      const changed = await guardedOrChanged(() =>
+        runGuardedBatch(db, proofGuard(access.proof, seasonProof), [
+          db
+            .update(seasons)
+            .set(written)
+            .where(and(eq(seasons.id, season.id), eq(seasons.status, "active"))),
+        ]),
+      );
+      return changed ?? projectSeason({ ...season, ...written });
+    },
+  );
+
+  if (!result.done) {
+    return result.kind === "unauthenticated" ? c.json(unauthorized, 401) : c.json(notFound, 404);
+  }
+  const outcome = result.value;
   if (outcome === "no-team") return c.json(notFound, 404);
   if (outcome === "no-season") return c.json(seasonNotFound, 404);
   if (outcome === "forbidden") return c.json(seasonLessonsManageRequired, 403);
   return c.json({ season: outcome });
+}
+
+/** Bound per membership check statement: five parameters a row keeps each statement under D1's 100. */
+const MEMBERSHIP_CHECKS_PER_STATEMENT = 15;
+
+function chunked<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let start = 0; start < items.length; start += size) {
+    chunks.push(items.slice(start, start + size));
+  }
+  return chunks;
+}
+
+/**
+ * The member's state as a role change read it, checked before its update in
+ * the same batch: the same active memberships with the same roles and no other
+ * active one, and for a grant the same active person and account.
+ */
+function memberStateChecks(
+  teamId: string,
+  personId: string,
+  rows: readonly InferRow<typeof adultMemberships>[],
+  targetIdentity: readonly SqlGuard[],
+): BatchQuery<unknown>[] {
+  const activeCount: SqlGuard = {
+    sql: "(SELECT COUNT(*) FROM adult_memberships WHERE adult_memberships.team_id = ? AND adult_memberships.person_id = ? AND adult_memberships.status = ?) = ?",
+    params: [teamId, personId, "active", rows.length],
+  };
+  const pinned = rows.map((row) =>
+    rowUnchanged("adult_memberships", {
+      id: row.id,
+      team_id: row.teamId,
+      person_id: row.personId,
+      role: row.role,
+      status: row.status,
+    }),
+  );
+  return [
+    abortUnless(proofGuard([activeCount, ...targetIdentity])),
+    ...chunked(pinned, MEMBERSHIP_CHECKS_PER_STATEMENT).map((chunk) =>
+      abortUnless(proofGuard(chunk)),
+    ),
+  ];
 }
 
 async function setCoCoachRole(
@@ -443,57 +515,79 @@ async function setCoCoachRole(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const scope = await requestTeamScope(db, c, c.param("teamId"));
-  const outcome = await db.transaction(async (tx) => {
-    const team = await ownedActiveTeam(tx, scope, identity.person.id);
-    if (team === undefined) return "no-team" as const;
-    if (team.createdByPersonId === c.param("personId")) return "owner" as const;
+  const memberId = c.param("personId");
+  const result = await retryGuardedWrite(
+    identity,
+    () => authenticatedAdult(db, sessions, c.header("cookie")),
+    async (actor) => {
+      const access = await teamAccess(db, scope, actor.person.id);
+      if (access === undefined || !access.capabilities.delegate) return "no-team" as const;
+      const team = access.team;
+      if (team.createdByPersonId === memberId) return "owner" as const;
 
-    if (role === "coach") {
-      const targetPerson = await tx
+      const targetIdentity: SqlGuard[] = [];
+      if (role === "coach") {
+        const targetPerson = await db
+          .select()
+          .from(people)
+          .where(and(eq(people.id, memberId), eq(people.status, "active")))
+          .get();
+        const targetAccount = await db
+          .select()
+          .from(accounts)
+          .where(and(eq(accounts.personId, memberId), eq(accounts.status, "active")))
+          .get();
+        if (targetPerson === undefined || targetAccount === undefined) return "no-member" as const;
+        targetIdentity.push(
+          rowUnchanged("people", { id: targetPerson.id, status: targetPerson.status }),
+          rowUnchanged("accounts", {
+            id: targetAccount.id,
+            person_id: targetAccount.personId,
+            status: targetAccount.status,
+          }),
+        );
+      }
+
+      const rows = await db
         .select()
-        .from(people)
-        .where(and(eq(people.id, c.param("personId")), eq(people.status, "active")))
-        .get();
-      const targetAccount = await tx
-        .select()
-        .from(accounts)
-        .where(and(eq(accounts.personId, c.param("personId")), eq(accounts.status, "active")))
-        .get();
-      if (targetPerson === undefined || targetAccount === undefined) return "no-member" as const;
-    }
+        .from(adultMemberships)
+        .where(
+          and(
+            eq(adultMemberships.teamId, team.id),
+            eq(adultMemberships.personId, memberId),
+            eq(adultMemberships.status, "active"),
+          ),
+        )
+        .all();
+      const held = grantedAccess(rows.map((membership) => membership.role));
+      if (held === undefined) return "no-member" as const;
+      if (held.role === "owner") return "owner" as const;
 
-    const rows = await tx
-      .select()
-      .from(adultMemberships)
-      .where(
-        and(
-          eq(adultMemberships.teamId, team.id),
-          eq(adultMemberships.personId, c.param("personId")),
-          eq(adultMemberships.status, "active"),
-        ),
-      )
-      .all();
-    const held = grantedAccess(rows.map((membership) => membership.role));
-    if (held === undefined) return "no-member" as const;
-    if (held.role === "owner") return "owner" as const;
+      const now = new Date(clock()).toISOString();
+      const changed = await guardedOrChanged(() =>
+        runGuardedBatch(db, proofGuard(access.proof), [
+          ...memberStateChecks(team.id, memberId, rows, targetIdentity),
+          db
+            .update(adultMemberships)
+            .set({ role, updatedAt: now })
+            .where(
+              and(
+                eq(adultMemberships.teamId, team.id),
+                eq(adultMemberships.personId, memberId),
+                eq(adultMemberships.status, "active"),
+                inList(adultMemberships.role, ["adult", "coach"]),
+              ),
+            ),
+        ]),
+      );
+      return changed ?? { personId: memberId, role };
+    },
+  );
 
-    const now = new Date(clock()).toISOString();
-    await tx
-      .update(adultMemberships)
-      .set({ role, updatedAt: now })
-      .where(
-        and(
-          eq(adultMemberships.teamId, team.id),
-          eq(adultMemberships.personId, c.param("personId")),
-          eq(adultMemberships.status, "active"),
-          inList(adultMemberships.role, ["adult", "coach"]),
-        ),
-      )
-      .run();
-
-    return { personId: c.param("personId"), role };
-  });
-
+  if (!result.done) {
+    return result.kind === "unauthenticated" ? c.json(unauthorized, 401) : c.json(notFound, 404);
+  }
+  const outcome = result.value;
   if (outcome === "no-team") return c.json(notFound, 404);
   if (outcome === "no-member") return c.json(adultMemberNotFound, 404);
   if (outcome === "owner") return c.json(ownerRoleCannotChange, 409);

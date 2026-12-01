@@ -31,7 +31,6 @@ import { formatLessonDuration } from "../app/lessons/lesson-card";
 import { lessonServices, recordLessonAnswer } from "../app/lessons/lessons";
 import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { parseReelCatalog, parseReelEpisode } from "../app/lessons/reel-contract";
-import { writeSeasonLessonAgeBand } from "../app/lib/server/teams";
 import { createApplication } from "../app/lib/server/composition";
 import { identityServices } from "../app/lib/server/identity";
 import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
@@ -742,14 +741,17 @@ async function storedBand(target: LessonTestApplication, seasonId: string) {
 
 describe("season lesson age band", () => {
   it("stores a band on the season, reads it back, and selects lessons for it", async () => {
-    const { app, db } = flagOn;
+    const { app } = flagOn;
     const cookie = await signIn(app);
     const { teamId, seasonId } = await seedTeam(app, cookie);
 
-    const season = await db.transaction((tx) =>
-      writeSeasonLessonAgeBand(tx, seasonId, { min: 8, max: 12 }, clock),
-    );
-    expect(season).toMatchObject({ id: seasonId, lessonAgeBand: { min: 8, max: 12 } });
+    const stored = await setSeasonBand(app, cookie, teamId, seasonId, {
+      lessonAgeBand: { min: 8, max: 12 },
+    });
+    expect(stored.status).toBe(200);
+    expect(json(stored)).toMatchObject({
+      season: { id: seasonId, lessonAgeBand: { min: 8, max: 12 } },
+    });
     expect(JSON.parse((await storedBand(flagOn, seasonId)) ?? "null")).toEqual({ min: 8, max: 12 });
 
     const team = await app.handle("GET", `/api/teams/${teamId}`, { headers: { cookie } });
@@ -768,7 +770,7 @@ describe("season lesson age band", () => {
   });
 
   it("falls back to the 5-7 pilot band when the season has no band or the band is cleared", async () => {
-    const { app, db, sql } = flagOn;
+    const { app, sql } = flagOn;
     const cookie = await signIn(app);
     const { teamId, seasonId } = await seedTeam(app, cookie);
     const team = await app.handle("GET", `/api/teams/${teamId}`, { headers: { cookie } });
@@ -782,13 +784,13 @@ describe("season lesson age band", () => {
     }
     expect(new Set(pilotPicks)).toEqual(new Set(["its-ok-to-strike-out", "run-to-first"]));
 
-    await db.transaction((tx) =>
-      writeSeasonLessonAgeBand(tx, seasonId, { min: 8, max: 12 }, clock),
-    );
-    const cleared = await db.transaction((tx) =>
-      writeSeasonLessonAgeBand(tx, seasonId, null, clock),
-    );
-    expect(cleared).not.toHaveProperty("lessonAgeBand");
+    const banded = await setSeasonBand(app, cookie, teamId, seasonId, {
+      lessonAgeBand: { min: 8, max: 12 },
+    });
+    expect(banded.status).toBe(200);
+    const cleared = await setSeasonBand(app, cookie, teamId, seasonId, { lessonAgeBand: null });
+    expect(cleared.status).toBe(200);
+    expect((json(cleared) as { season: object }).season).not.toHaveProperty("lessonAgeBand");
     expect(await storedBand(flagOn, seasonId)).toBeNull();
     expect(await currentSlug(app, cookie, teamId)).toBe(currentLesson().slug);
 
