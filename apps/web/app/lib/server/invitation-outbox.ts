@@ -169,6 +169,8 @@ export interface InvitationOutbox {
   transaction<R>(
     operation: (db: Db, sealDelivery: SealInvitationDelivery) => Promise<R>,
   ): Promise<R>;
+  /** Seals one delivery intent into an outbox insert built on `db`, for the caller's own batch. */
+  sealDelivery(db: Db, intent: InvitationDeliveryIntent): Promise<BatchQuery<{ changes: number }>>;
   requestSchedule(): Promise<void>;
   schedulePending(): Promise<number>;
   runOnce(): Promise<RunResult | null>;
@@ -194,13 +196,18 @@ export const INVITATION_SENDS_PER_TEAM_PER_WINDOW = 100;
  */
 export const INVITATION_SENDS_PER_PERSON_PER_WINDOW = 200;
 
+/** The earliest send time that still counts against the budget at `nowMs`. */
+export function invitationSendWindowStart(nowMs: number): string {
+  return new Date(nowMs - INVITATION_SEND_WINDOW_MS).toISOString();
+}
+
 /** Counts queued sends, not invitation rows, so resends spend the same budget. */
 export async function invitationSendLimitReached(
   tx: Db,
   scope: { readonly teamId: string; readonly personId: string },
   nowMs: number,
 ): Promise<boolean> {
-  const windowStart = new Date(nowMs - INVITATION_SEND_WINDOW_MS).toISOString();
+  const windowStart = invitationSendWindowStart(nowMs);
   const sendsWhere = (owner: ReturnType<typeof eq>) =>
     tx
       .select()
@@ -370,33 +377,36 @@ export function createInvitationOutboxOperations(
       .run();
   });
 
+  async function sealDelivery(target: Db, intent: InvitationDeliveryIntent) {
+    const key = deliveryKey(intent.invitationId, intent.tokenHash);
+    const nowIso = new Date(clock()).toISOString();
+    const encryptedPayload = await options.cipher.seal({
+      ...intent.delivery,
+      idempotencyKey: key,
+    });
+    return target.insert(invitationOutbox).values({
+      id: `invitation_delivery_${crypto.randomUUID()}`,
+      invitationId: intent.invitationId,
+      deliveryKey: key,
+      tokenHash: intent.tokenHash,
+      queuedByPersonId: intent.queuedByPersonId,
+      encryptedPayload,
+      status: "pending",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      queuedAt: null,
+      deliveredAt: null,
+    });
+  }
+
   return {
     transaction(operation) {
       return options.sql.transaction(async (transactionSql) => {
         const transactionDb = createDb(transactionSql);
-        return operation(transactionDb, async (intent) => {
-          const key = deliveryKey(intent.invitationId, intent.tokenHash);
-          const nowIso = new Date(clock()).toISOString();
-          const encryptedPayload = await options.cipher.seal({
-            ...intent.delivery,
-            idempotencyKey: key,
-          });
-          return transactionDb.insert(invitationOutbox).values({
-            id: `invitation_delivery_${crypto.randomUUID()}`,
-            invitationId: intent.invitationId,
-            deliveryKey: key,
-            tokenHash: intent.tokenHash,
-            queuedByPersonId: intent.queuedByPersonId,
-            encryptedPayload,
-            status: "pending",
-            createdAt: nowIso,
-            updatedAt: nowIso,
-            queuedAt: null,
-            deliveredAt: null,
-          });
-        });
+        return operation(transactionDb, (intent) => sealDelivery(transactionDb, intent));
       });
     },
+    sealDelivery,
     async requestSchedule() {
       try {
         await this.schedulePending();

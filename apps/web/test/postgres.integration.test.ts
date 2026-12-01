@@ -393,6 +393,66 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
     }
   }, 30_000);
 
+  it("keeps one active membership when two pools accept two invitations for one adult at once", async () => {
+    const runtime = await boot();
+    const peer = await boot();
+    const owner = await adult(runtime, "accept_race_owner");
+    const recipient = await adult(runtime, "accept_race_recipient");
+    const created = await runtime.app.handle("POST", "/api/teams", {
+      headers: headers(owner),
+      body: { name: "Postgres Accept Race" },
+    });
+    expect(created.status).toBe(201);
+    const { team } = z.object({ team: entity }).parse(JSON.parse(created.body));
+    const tokenFor = async (invitedRole: "adult" | "owner") => {
+      const response = await runtime.app.handle("POST", `/api/teams/${team.id}/invitations`, {
+        headers: headers(owner),
+        body: {
+          invitedRole,
+          inviteeLabel: `Race ${invitedRole}`,
+          recipientBinding: { kind: "confirmed_person", personId: "person_accept_race_recipient" },
+        },
+      });
+      expect(response.status).toBe(201);
+      const { invitation } = z.object({ invitation: entity }).parse(JSON.parse(response.body));
+      await runtime.outbox?.drain();
+      const link = deliveries.find((payload) => payload.invitationId === invitation.id)?.inviteUrl;
+      expect(link).toBeTruthy();
+      return link?.slice("/invite#".length);
+    };
+    const adultToken = await tokenFor("adult");
+    const ownerToken = await tokenFor("owner");
+    const accept = (app: RuntimeApplication, token: string | undefined) => () =>
+      app.app.handle("POST", "/api/invitations/accept", {
+        headers: headers(recipient),
+        body: { token },
+      });
+
+    const accepted = await race(runtime, team.id, [
+      accept(runtime, adultToken),
+      accept(peer, ownerToken),
+    ]);
+
+    expect(accepted.map((response) => response.status)).toEqual([200, 200]);
+    expect(
+      accepted.map((response) =>
+        z.object({ membership: z.object({ role: z.string() }) }).parse(JSON.parse(response.body)),
+      ),
+    ).toEqual([{ membership: { role: "adult" } }, { membership: { role: "owner" } }]);
+    expect(
+      await runtime.sql
+        .prepare(
+          "SELECT role FROM adult_memberships WHERE team_id = ? AND person_id = ? AND status = 'active'",
+        )
+        .all([team.id, "person_accept_race_recipient"]),
+    ).toEqual([{ role: "owner" }]);
+    expect(
+      await runtime.sql
+        .prepare("SELECT status FROM invitations WHERE team_id = ? ORDER BY invited_role")
+        .all([team.id]),
+    ).toEqual([{ status: "accepted" }, { status: "accepted" }]);
+  }, 30_000);
+
   it("answers a roster name key race with the same 409 or verdict as a sequential write", async () => {
     const runtime = await boot();
     const peer = await boot();
