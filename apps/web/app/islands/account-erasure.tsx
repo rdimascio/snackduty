@@ -4,6 +4,8 @@ import { useState } from "react";
 import { defineIsland } from "@lesto/ui";
 
 import type { ManagedChild } from "../account/account-data";
+import { accountEraseFailure } from "../account/account-erase-failure";
+import type { BlockedAccountErase } from "../account/account-erase-failure";
 import { inputClassName, labelClassName } from "../team/team-view";
 
 const destructiveButtonClassName =
@@ -92,23 +94,6 @@ function EraseChild({ child }: { child: ManagedChild }): ReactNode {
   );
 }
 
-interface BlockedResponse {
-  soleOwnerTeams: { id: string; name: string }[];
-  soleGuardianOf: { participantId: string }[];
-}
-
-function blockedReason(body: BlockedResponse): string {
-  const reasons = [];
-  if (body.soleOwnerTeams.length > 0) {
-    const names = body.soleOwnerTeams.map((team) => team.name).join(", ");
-    reasons.push(`you are the only owner of ${names}; add another owner or archive the team`);
-  }
-  if (body.soleGuardianOf.length > 0) {
-    reasons.push("you are the only guardian of a child; erase that child's data first");
-  }
-  return `Your account was not erased: ${reasons.join(", and ")}.`;
-}
-
 function EraseAccount({ confirmation }: { confirmation: string }): ReactNode {
   const [typed, setTyped] = useState("");
   const [pending, setPending] = useState(false);
@@ -126,7 +111,7 @@ function EraseAccount({ confirmation }: { confirmation: string }): ReactNode {
     setPending(false);
     setFailure(
       response?.status === 409
-        ? blockedReason((await response.json()) as BlockedResponse)
+        ? accountEraseFailure((await response.json()) as BlockedAccountErase)
         : `Type "${confirmation}" exactly as shown.`,
     );
   }

@@ -50,6 +50,7 @@ const eraseSpansTeams = {
 } as const;
 
 const accountEraseBlocked = "account erase blocked";
+export const ACCOUNT_ERASE_INTERRUPTED = "account changed during erase; try again";
 
 export type ChildEraseAuthority = "allowed" | "not-found" | "self-granted" | "multi-team";
 
@@ -140,7 +141,7 @@ function lockRows(
 
 const POSTGRES_DEADLOCK_DETECTED = "40P01";
 
-const ERASED_TABLES = [
+const CHILD_ERASE_TABLES = [
   "skill_events",
   "lesson_answers",
   "event_attendance",
@@ -152,14 +153,46 @@ const ERASED_TABLES = [
   "people",
 ];
 
-/** A write that landed between the reads and the batch, which a fresh read resolves; the batch wrote nothing. */
-function racedErasure(error: unknown): boolean {
-  return (
-    isForeignKeyViolation(error, ERASED_TABLES) ||
-    errorChain(error).some(
-      (link) => (link as { code?: unknown } | null)?.code === POSTGRES_DEADLOCK_DETECTED,
-    )
+const ACCOUNT_ERASE_TABLES = [
+  "invitation_delivery_outbox",
+  "invitations",
+  "email_sign_in_links",
+  "verified_identity_emails",
+  "provider_identity_links",
+  "calendar_feed_tokens",
+  "duty_slots",
+  "adult_memberships",
+  "memberships",
+  "guardian_relationships",
+  "people",
+  "accounts",
+];
+
+function isDeadlock(error: unknown): boolean {
+  return errorChain(error).some(
+    (link) => (link as { code?: unknown } | null)?.code === POSTGRES_DEADLOCK_DETECTED,
   );
+}
+
+/**
+ * A write that landed between the reads and the batch, which a fresh read
+ * resolves; the batch wrote nothing. A foreign key failure counts only on the
+ * first try: one that repeats on fresh reads is not a race, so it surfaces.
+ */
+function racedErasure(tables: readonly string[], firstTry: boolean) {
+  return (error: unknown): boolean =>
+    (firstTry && isForeignKeyViolation(error, tables)) || isDeadlock(error);
+}
+
+const FIRST_TRY = 1;
+
+/** Calls `attempt` with whether this is the request's first try. */
+function numberedTries<T>(attempt: (actor: AdultIdentity, firstTry: boolean) => Promise<T>) {
+  let tries = 0;
+  return (actor: AdultIdentity): Promise<T> => {
+    tries += 1;
+    return attempt(actor, tries === FIRST_TRY);
+  };
 }
 
 /** The actor's active account and person, pinned; undefined once either is gone. */
@@ -345,6 +378,7 @@ async function eraseChildOnce(
   identity: AdultIdentity,
   participantId: string,
   confirmName: string,
+  firstTry: boolean,
 ): Promise<ChildEraseOutcome | typeof EVIDENCE_CHANGED> {
   const actor = await actorProof(db, identity);
   if (actor === undefined) return EVIDENCE_CHANGED;
@@ -392,7 +426,7 @@ async function eraseChildOnce(
         ...guardStatements([...proof, ...childRows]),
         ...participantErasure(db, participant, guardianPersonIds),
       ]),
-    racedErasure,
+    racedErasure(CHILD_ERASE_TABLES, firstTry),
   );
   return changed ?? "erased";
 }
@@ -719,10 +753,17 @@ function tombstoned(identity: AdultIdentity): SqlGuard[] {
   ];
 }
 
+interface AccountEraseTry {
+  readonly nowIso: string;
+  readonly firstTry: boolean;
+  /** Only Postgres runs other statements between a batch's statements, so only it needs row locks. */
+  readonly lockRead: boolean;
+}
+
 async function eraseAccountOnce(
   db: Db,
   identity: AdultIdentity,
-  nowIso: string,
+  { nowIso, firstTry, lockRead }: AccountEraseTry,
 ): Promise<AccountEraseOutcome | typeof EVIDENCE_CHANGED> {
   const actor = await actorProof(db, identity);
   if (actor === undefined) return EVIDENCE_CHANGED;
@@ -753,19 +794,34 @@ async function eraseAccountOnce(
     ),
   ];
   const addresses = distinct(emails.map((row) => row.normalizedEmail));
+  const rowLocks = lockRead
+    ? [
+        ...lockRows("adult_memberships", owned.lockedIds),
+        ...lockRows("guardian_relationships", guarded.lockedIds),
+      ]
+    : [];
 
   const changed = await guardedOrChanged(
     () =>
       runGuardedBatch(db, proofGuard(tombstoned(identity)), [
-        ...lockRows("adult_memberships", owned.lockedIds),
-        ...lockRows("guardian_relationships", guarded.lockedIds),
+        ...rowLocks,
         ...guardStatements([...actor, ...owned.proof, ...guarded.proof, ...emailRows]),
         ...accountErasure(db, identity, addresses, nowIso),
       ]),
-    racedErasure,
+    racedErasure(ACCOUNT_ERASE_TABLES, firstTry),
   );
   return changed ?? { status: "erased" };
 }
+
+function blockedBody(error: string, outcome: Extract<AccountEraseOutcome, { status: "blocked" }>) {
+  return {
+    error,
+    soleOwnerTeams: outcome.soleOwnerTeams,
+    soleGuardianOf: outcome.soleGuardianOf,
+  };
+}
+
+const nothingBlocking = { status: "blocked", soleOwnerTeams: [], soleGuardianOf: [] } as const;
 
 export interface ErasureRouteOptions {
   readonly db: Db;
@@ -785,7 +841,9 @@ export function registerErasureRoutes(app: Lesto, options: ErasureRouteOptions) 
       const result = await retryGuardedWrite(
         identity,
         () => authenticatedAdult(db, sessions, c.header("cookie")),
-        (actor) => eraseChildOnce(db, actor, participantId, input.confirmName),
+        numberedTries((actor, firstTry) =>
+          eraseChildOnce(db, actor, participantId, input.confirmName, firstTry),
+        ),
       );
       if (!result.done) {
         return result.kind === "unauthenticated"
@@ -807,22 +865,22 @@ export function registerErasureRoutes(app: Lesto, options: ErasureRouteOptions) 
       const result = await retryGuardedWrite(
         identity,
         () => authenticatedAdult(db, sessions, c.header("cookie")),
-        (actor) => eraseAccountOnce(db, actor, nowIso),
+        numberedTries((actor, firstTry) =>
+          eraseAccountOnce(db, actor, {
+            nowIso,
+            firstTry,
+            lockRead: options.sql.dialect === "postgres",
+          }),
+        ),
       );
-      if (!result.done && result.kind === "unauthenticated") return c.json(unauthorized, 401);
-      const outcome: AccountEraseOutcome = result.done
-        ? result.value
-        : { status: "blocked", soleOwnerTeams: [], soleGuardianOf: [] };
-      if (outcome.status === "blocked") {
-        return c.json(
-          {
-            error: accountEraseBlocked,
-            soleOwnerTeams: outcome.soleOwnerTeams,
-            soleGuardianOf: outcome.soleGuardianOf,
-          },
-          409,
-        );
+      if (!result.done) {
+        return result.kind === "unauthenticated"
+          ? c.json(unauthorized, 401)
+          : c.json(blockedBody(ACCOUNT_ERASE_INTERRUPTED, nothingBlocking), 409);
       }
+      const outcome = result.value;
+      if (outcome.status === "blocked")
+        return c.json(blockedBody(accountEraseBlocked, outcome), 409);
       await revokeAllAccountSessions(options.sql, identity.account.id);
       return {
         status: 200,
