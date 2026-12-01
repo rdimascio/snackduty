@@ -9,7 +9,9 @@ import {
   proofGuard,
   runGuardedBatch,
 } from "../app/lib/server/authorization";
+import { generateBearerToken, hashBearerToken } from "../app/lib/server/bearer-tokens";
 import { applicationMigrations } from "../app/lib/server/composition";
+import { EMAIL_SIGN_IN_TTL_MS, emailSignInLinks } from "../app/lib/server/email-sign-in";
 import { errorChain } from "../app/lib/server/error-chain";
 import { accounts, people, VERIFIED_SESSION_COOKIE } from "../app/lib/server/identity";
 import { createOrganizations, SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
@@ -634,6 +636,55 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
     expect(
       await runtime.sql.prepare("SELECT COUNT(*)::integer AS count FROM batch_guard").get(),
     ).toEqual({ count: 0 });
+  }, 30_000);
+
+  it("signs in exactly one of two concurrent redeems of one email link", async () => {
+    const runtime = await boot();
+    const peer = await boot();
+    const now = clock();
+    const token = generateBearerToken();
+    const linkId = "email_sign_in_pg_race";
+    const email = "pg-race@example.test";
+    await runtime.db
+      .insert(emailSignInLinks)
+      .values({
+        id: linkId,
+        tokenHash: await hashBearerToken(token),
+        normalizedEmail: email,
+        status: "pending",
+        createdAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + EMAIL_SIGN_IN_TTL_MS).toISOString(),
+        sentAt: null,
+        consumedAt: null,
+      })
+      .run();
+    const verify = (app: RuntimeApplication) => () =>
+      app.app.handle("POST", "/api/auth/email/verify", {
+        headers: { "sec-fetch-site": "same-origin" },
+        body: { token, adultConsent: true },
+      });
+
+    const responses = await race(
+      runtime,
+      linkId,
+      [verify(runtime), verify(peer)],
+      "UPDATE email_sign_in_links SET id = id WHERE id = ?",
+    );
+
+    expect(responses.map((response) => response.status).toSorted()).toEqual([200, 401]);
+    const count = async (statement: string) =>
+      z.object({ count: z.number() }).parse(await runtime.sql.prepare(statement).get([email]))
+        .count;
+    expect(
+      await count(
+        "SELECT COUNT(*)::integer AS count FROM provider_identity_links WHERE subject = ?",
+      ),
+    ).toBe(1);
+    expect(
+      await count(
+        "SELECT COUNT(*)::integer AS count FROM lesto_sessions WHERE user_id IN (SELECT account_id FROM provider_identity_links WHERE subject = ?)",
+      ),
+    ).toBe(1);
   }, 30_000);
 
   it("puts every team in an organization, seeds the three organizations and enforces the constraints", async () => {

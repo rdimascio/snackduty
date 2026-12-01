@@ -1,4 +1,14 @@
-import { and, createTableSql, defineTable, dropTableSql, eq, gt, lte, text } from "@lesto/db";
+import {
+  and,
+  createTableSql,
+  defineTable,
+  dropTableSql,
+  eq,
+  gt,
+  isNull,
+  lte,
+  text,
+} from "@lesto/db";
 import type { Db } from "@lesto/db";
 import type { MigrationEntry } from "@lesto/migrate";
 import type { Lesto } from "@lesto/web";
@@ -14,7 +24,9 @@ import type { AuthenticatedIdentity } from "@snackday/domain";
 import type { z } from "zod";
 
 import type { Clock, SessionService } from "./application-contracts";
-import { resolveProviderIdentity, startSession } from "./authentication";
+import { redeemSignInClaim, startSession } from "./authentication";
+import { abortUnless, isBatchGuardAbort } from "./authorization";
+import type { SqlGuard } from "./authorization";
 import { generateBearerToken, hashBearerToken } from "./bearer-tokens";
 import type { EmailTransport } from "./email";
 
@@ -23,6 +35,7 @@ export const EMAIL_SIGN_IN_TTL_MS = 15 * 60 * 1_000;
 /** Links one address may request inside one TTL window before requests go quiet. */
 export const EMAIL_SIGN_IN_LIMIT_PER_WINDOW = 5;
 const EMAIL_SIGN_IN_TTL_MINUTES = EMAIL_SIGN_IN_TTL_MS / (60 * 1_000);
+const PENDING = "pending";
 
 export const emailSignInLinks = defineTable("email_sign_in_links", {
   id: text("id").primaryKey(),
@@ -109,6 +122,70 @@ async function liveLink(db: Db, token: string, nowIso: string) {
     .get();
 }
 
+const ISSUE_ATTEMPTS = 2;
+
+interface LinkRequest {
+  readonly id: string;
+  readonly tokenHash: string;
+  readonly normalizedEmail: string;
+  readonly now: number;
+}
+
+function liveLinksAtMostLimit(normalizedEmail: string, nowIso: string): SqlGuard {
+  return {
+    sql: "(SELECT COUNT(*) FROM email_sign_in_links WHERE email_sign_in_links.normalized_email = ? AND email_sign_in_links.expires_at > ?) <= ?",
+    params: [normalizedEmail, nowIso, EMAIL_SIGN_IN_LIMIT_PER_WINDOW],
+  };
+}
+
+/**
+ * Prune expired links and store a new one in one batch, unless the address
+ * already holds the per-window limit of live links. The batch ends with the
+ * limit checked again, so a link another request stored after the read rolls
+ * this one back.
+ */
+async function issueLink(
+  db: Db,
+  request: LinkRequest,
+): Promise<"issued" | "throttled" | "changed"> {
+  const nowIso = new Date(request.now).toISOString();
+  const pruneExpired = db.delete(emailSignInLinks).where(lte(emailSignInLinks.expiresAt, nowIso));
+  const recent = await db
+    .select()
+    .from(emailSignInLinks)
+    .where(
+      and(
+        eq(emailSignInLinks.normalizedEmail, request.normalizedEmail),
+        gt(emailSignInLinks.expiresAt, nowIso),
+      ),
+    )
+    .all();
+  if (recent.length >= EMAIL_SIGN_IN_LIMIT_PER_WINDOW) {
+    await pruneExpired.run();
+    return "throttled";
+  }
+  try {
+    await db.batch([
+      pruneExpired,
+      db.insert(emailSignInLinks).values({
+        id: request.id,
+        tokenHash: request.tokenHash,
+        normalizedEmail: request.normalizedEmail,
+        status: PENDING,
+        createdAt: nowIso,
+        expiresAt: new Date(request.now + EMAIL_SIGN_IN_TTL_MS).toISOString(),
+        sentAt: null,
+        consumedAt: null,
+      }),
+      abortUnless(liveLinksAtMostLimit(request.normalizedEmail, nowIso)),
+    ]);
+  } catch (error) {
+    if (isBatchGuardAbort(error)) return "changed";
+    throw error;
+  }
+  return "issued";
+}
+
 export function createEmailSignIn(options: EmailSignInOptions): EmailSignInOperations {
   return {
     async preview(input) {
@@ -122,37 +199,18 @@ export function createEmailSignIn(options: EmailSignInOptions): EmailSignInOpera
 
       const token = generateBearerToken();
       const tokenHash = await hashBearerToken(token);
-      const now = options.clock();
-      const nowIso = new Date(now).toISOString();
       const id = `email_sign_in_${crypto.randomUUID()}`;
-      const issued = await options.db.transaction(async (tx) => {
-        await tx.delete(emailSignInLinks).where(lte(emailSignInLinks.expiresAt, nowIso)).run();
-        const recent = await tx
-          .select()
-          .from(emailSignInLinks)
-          .where(
-            and(
-              eq(emailSignInLinks.normalizedEmail, input.email),
-              gt(emailSignInLinks.expiresAt, nowIso),
-            ),
-          )
-          .all();
-        if (recent.length >= EMAIL_SIGN_IN_LIMIT_PER_WINDOW) return false;
-        await tx
-          .insert(emailSignInLinks)
-          .values({
-            id,
-            tokenHash,
-            normalizedEmail: input.email,
-            status: "pending",
-            createdAt: nowIso,
-            expiresAt: new Date(now + EMAIL_SIGN_IN_TTL_MS).toISOString(),
-            sentAt: null,
-            consumedAt: null,
-          })
-          .run();
-        return true;
-      });
+      let issued = false;
+      for (let attempt = 0; attempt < ISSUE_ATTEMPTS && !issued; attempt += 1) {
+        const outcome = await issueLink(options.db, {
+          id,
+          tokenHash,
+          normalizedEmail: input.email,
+          now: options.clock(),
+        });
+        if (outcome === "throttled") break;
+        issued = outcome === "issued";
+      }
       // A throttled request answers like a sent one, so the response never
       // tells a caller how often an address has asked.
       if (!issued) return "sent";
@@ -177,28 +235,37 @@ export function createEmailSignIn(options: EmailSignInOptions): EmailSignInOpera
     },
 
     async verify(input) {
-      const identity = await options.db.transaction(async (tx) => {
+      const { db } = options;
+      const identity = await redeemSignInClaim(db, async () => {
         const nowIso = new Date(options.clock()).toISOString();
-        const link = await liveLink(tx, input.token, nowIso);
+        const link = await liveLink(db, input.token, nowIso);
         if (link === undefined) return undefined;
-        const consumed = await tx
-          .update(emailSignInLinks)
-          .set({ status: "consumed", consumedAt: nowIso })
-          .where(and(eq(emailSignInLinks.id, link.id), eq(emailSignInLinks.status, "pending")))
-          .run();
-        if (consumed.changes !== 1) return undefined;
-        return resolveProviderIdentity(
-          tx,
-          "email",
-          {
+        return {
+          now: nowIso,
+          live: {
+            sql: "EXISTS (SELECT 1 FROM email_sign_in_links WHERE email_sign_in_links.id = ? AND email_sign_in_links.status = ? AND email_sign_in_links.consumed_at IS NULL AND email_sign_in_links.expires_at > ?)",
+            params: [link.id, PENDING, nowIso],
+          },
+          consume: db
+            .update(emailSignInLinks)
+            .set({ status: "consumed", consumedAt: nowIso })
+            .where(
+              and(
+                eq(emailSignInLinks.id, link.id),
+                eq(emailSignInLinks.status, PENDING),
+                isNull(emailSignInLinks.consumedAt),
+                gt(emailSignInLinks.expiresAt, nowIso),
+              ),
+            ),
+          provider: "email",
+          identity: {
             issuer: EMAIL_SIGN_IN_ISSUER,
             subject: link.normalizedEmail,
             email: link.normalizedEmail,
             emailVerified: true,
           },
-          input.displayName,
-          nowIso,
-        );
+          displayName: input.displayName,
+        };
       });
       if (identity === undefined) return undefined;
       return { identity, cookie: await startSession(options, identity.account.id) };

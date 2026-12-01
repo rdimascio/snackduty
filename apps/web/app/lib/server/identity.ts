@@ -10,6 +10,7 @@ import type { Db, SqlDatabase } from "@lesto/db";
 import type { MigrationEntry } from "@lesto/migrate";
 import { z } from "zod";
 import type { SessionService } from "./application-contracts";
+import { isUniqueViolationOn } from "./unique-violation";
 
 export const people = defineTable("people", {
   id: text("id").primaryKey(),
@@ -171,60 +172,81 @@ function isFixtureValid(
   );
 }
 
+class DevelopmentIdentityUnavailableError extends Error {
+  constructor() {
+    super("Development identity is unavailable.");
+  }
+}
+
+const PERSONA_ATTEMPTS = 2;
+const PERSONA_RACED = Symbol("development persona raced");
+const PERSONA_TABLES = ["people", "accounts"] as const;
+
 /**
  * Idempotently ensure ONE allowlisted persona's fixed Person+Account pair.
  * Creating is only legal when BOTH rows are absent; a half-present or mutated
  * fixture is refused rather than repaired, exactly like the original
  * single-adult behavior.
  */
-export function ensureDevelopmentPersona(db: Db, persona: DevPersonaKey): Promise<AdultIdentity> {
+export async function ensureDevelopmentPersona(
+  db: Db,
+  persona: DevPersonaKey,
+): Promise<AdultIdentity> {
   const fixture = DEV_PERSONAS[persona];
 
-  return db.transaction(async (tx) => {
-    const existingPerson = await tx
-      .select()
-      .from(people)
-      .where(eq(people.id, fixture.personId))
-      .get();
-    const existingAccount = await tx
-      .select()
-      .from(accounts)
-      .where(eq(accounts.id, fixture.accountId))
-      .get();
+  for (let attempt = 0; attempt < PERSONA_ATTEMPTS; attempt += 1) {
+    const outcome = await ensurePersonaRows(db, fixture);
+    if (outcome !== PERSONA_RACED) return outcome;
+  }
+  throw new DevelopmentIdentityUnavailableError();
+}
 
-    if (existingPerson === undefined && existingAccount === undefined) {
-      const now = new Date().toISOString();
+/** Both rows absent: insert both in one batch, whose primary keys refuse a racing second insert. */
+async function ensurePersonaRows(
+  db: Db,
+  fixture: DevPersonaFixture,
+): Promise<AdultIdentity | typeof PERSONA_RACED> {
+  const existingPerson = await db
+    .select()
+    .from(people)
+    .where(eq(people.id, fixture.personId))
+    .get();
+  const existingAccount = await db
+    .select()
+    .from(accounts)
+    .where(eq(accounts.id, fixture.accountId))
+    .get();
 
-      await tx
-        .insert(people)
-        .values({
-          id: fixture.personId,
-          displayName: fixture.displayName,
-          status: "active",
-          createdAt: now,
-          updatedAt: now,
-        })
-        .run();
-      await tx
-        .insert(accounts)
-        .values({
-          id: fixture.accountId,
-          personId: fixture.personId,
-          status: "active",
-          createdAt: now,
-          updatedAt: now,
-        })
-        .run();
-
-      return personaProjection(fixture);
-    }
-
+  if (existingPerson !== undefined || existingAccount !== undefined) {
     if (!isFixtureValid(fixture, existingPerson, existingAccount)) {
-      throw new Error("Development identity is unavailable.");
+      throw new DevelopmentIdentityUnavailableError();
     }
-
     return personaProjection(fixture);
-  });
+  }
+
+  const now = new Date().toISOString();
+  try {
+    await db.batch([
+      db.insert(people).values({
+        id: fixture.personId,
+        displayName: fixture.displayName,
+        status: "active",
+        createdAt: now,
+        updatedAt: now,
+      }),
+      db.insert(accounts).values({
+        id: fixture.accountId,
+        personId: fixture.personId,
+        status: "active",
+        createdAt: now,
+        updatedAt: now,
+      }),
+    ]);
+  } catch (error) {
+    if (isUniqueViolationOn(error, PERSONA_TABLES)) return PERSONA_RACED;
+    throw error;
+  }
+  return personaProjection(fixture);
 }
 
 /**
