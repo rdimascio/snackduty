@@ -406,7 +406,7 @@ async function eventCreationReceipt(
  * refusing a row. SQLite names the table in its message; Postgres names the
  * index in its `constraint` field and its message.
  */
-function isUniqueViolation(error: unknown, table: string, index: string): boolean {
+export function isUniqueViolation(error: unknown, table: string, index: string): boolean {
   return errorChain(error).some((link) => {
     if (!(link instanceof Error)) return false;
     const fields = link as { readonly code?: unknown; readonly constraint?: unknown };

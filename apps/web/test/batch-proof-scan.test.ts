@@ -35,7 +35,6 @@ const REMAINING_TRANSACTIONS: Readonly<Record<string, number>> = {
   "dev/skill-events.ts": 1,
   "lessons/lessons.ts": 1,
   "lib/server/authentication.ts": 1,
-  "lib/server/calendar-feeds.ts": 2,
   "lib/server/email-sign-in.ts": 2,
   "lib/server/erasure.ts": 2,
   "lib/server/identity.ts": 1,
@@ -43,7 +42,6 @@ const REMAINING_TRANSACTIONS: Readonly<Record<string, number>> = {
   "lib/server/invitations.ts": 4,
   "lib/server/roster-import.ts": 1,
   "lib/server/roster.ts": 2,
-  "lib/server/teams.ts": 3,
 };
 
 async function appWriteSites(): Promise<WriteSite[]> {
