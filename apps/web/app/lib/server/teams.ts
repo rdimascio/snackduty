@@ -191,6 +191,11 @@ export function grantedAccess(
   return role === undefined || level === undefined ? undefined : { role, level };
 }
 
+export interface TeamScope {
+  readonly teamId: string;
+  readonly organizationId: string;
+}
+
 /**
  * THE team authorization seam: every team-scoped surface resolves the caller's
  * relationship to a team through this one helper (directly or via the
@@ -204,11 +209,6 @@ export function grantedAccess(
  *   unknown roles — resolves to undefined, and callers answer the same 404 a
  *   missing team gets: existence itself is never disclosed, never a 403.
  */
-export interface TeamScope {
-  readonly teamId: string;
-  readonly organizationId: string;
-}
-
 export async function teamAccess(tx: Db, scope: TeamScope, personId: string) {
   const evidence = await authorizationContext(tx, personId, {
     teamId: scope.teamId,
@@ -238,16 +238,6 @@ export async function requestTeamScope(
   teamId: string,
 ): Promise<TeamScope> {
   return { teamId, organizationId: await requestOrganizationId(db, request) };
-}
-
-/**
- * The team's own organization as its scope, for an actor-less background job
- * that runs with no request and so has no request tenant. Never call it from a
- * request handler: there the scope comes from `requestTeamScope`.
- */
-export async function storedTeamScope(db: Db, teamId: string): Promise<TeamScope | undefined> {
-  const row = await db.select().from(teams).where(eq(teams.id, teamId)).get();
-  return row === undefined ? undefined : { teamId, organizationId: row.organizationId };
 }
 
 export async function manageableActiveTeam(tx: Db, scope: TeamScope, personId: string) {

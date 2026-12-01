@@ -10,7 +10,8 @@ import { hashBearerToken } from "./bearer-tokens";
 import type { InviteDeliverer, InviteDelivery } from "./invite-delivery";
 import { invitations } from "./invitations";
 import { accounts, people } from "./identity";
-import { ownedActiveTeam, storedTeamScope } from "./teams";
+import { ownedActiveTeam, teams } from "./teams";
+import type { TeamScope } from "./teams";
 
 const JOB_NAME = "invitation.delivery";
 const QUEUE_NAME = "invitation-delivery";
@@ -89,6 +90,7 @@ const deliverySchema = z.strictObject({
   invitedRole: z.enum(["owner", "adult"]),
   recipient: recipientBindingSchema,
   inviteUrl: z.string().startsWith("/invite#"),
+  linkOrigin: z.string().startsWith("https://").optional(),
 });
 
 export interface InvitationPayloadCipher {
@@ -248,6 +250,16 @@ async function cancel(db: Db, id: string, nowIso: string): Promise<void> {
     .run();
 }
 
+/**
+ * The job runs with no request, so it has no request tenant: it rechecks the
+ * inviter inside the team's own organization. The request that queued the
+ * delivery was already scoped to the request organization.
+ */
+async function outboxTeamScope(db: Db, teamId: string): Promise<TeamScope | undefined> {
+  const row = await db.select().from(teams).where(eq(teams.id, teamId)).get();
+  return row === undefined ? undefined : { teamId, organizationId: row.organizationId };
+}
+
 export function createInvitationOutboxOperations(
   options: InvitationOutboxOptions,
 ): InvitationOutbox {
@@ -291,7 +303,7 @@ export function createInvitationOutboxOperations(
       return;
     }
 
-    const scope = await storedTeamScope(db, invitation.teamId);
+    const scope = await outboxTeamScope(db, invitation.teamId);
     const team =
       scope === undefined
         ? undefined

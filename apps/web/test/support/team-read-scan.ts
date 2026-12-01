@@ -125,13 +125,28 @@ export function scanTeamReads(file: string, text: string): TeamReadSite[] {
 
 const readKey = (site: TeamReadSite) => `${site.file}#${site.owner}`;
 
-/** Team reads with no organization filter and no allowlist entry. A join is never scoped. */
+function unscopedReadsPerKey(sites: readonly TeamReadSite[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const site of sites) {
+    if (!site.scoped) counts.set(readKey(site), (counts.get(readKey(site)) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * Team reads with no organization filter and no allowlist entry. An entry
+ * covers its function only while that function holds exactly one unscoped
+ * read, and a join is never scoped.
+ */
 export function unscopedTeamReads(
   sites: readonly TeamReadSite[],
   allowlist: TeamReadAllowlist,
 ): string[] {
+  const counts = unscopedReadsPerKey(sites);
+  const allowlisted = (site: TeamReadSite) =>
+    site.kind === "from" && readKey(site) in allowlist && counts.get(readKey(site)) === 1;
   return sites
-    .filter((site) => !site.scoped && !(site.kind === "from" && readKey(site) in allowlist))
+    .filter((site) => !site.scoped && !allowlisted(site))
     .map((site) => `app/${site.file}:${site.line} unscoped team ${site.kind} in ${site.owner}`);
 }
 

@@ -15,7 +15,7 @@ const TEST_FILE = /\.test\.tsx?$/u;
 const CROSS_ORGANIZATION_READS: TeamReadAllowlist = {
   "lib/server/erasure.ts#soleOwnedTeams":
     "account erasure is global: one person can own teams in several organizations",
-  "lib/server/teams.ts#storedTeamScope":
+  "lib/server/invitation-outbox.ts#outboxTeamScope":
     "the invitation outbox job runs with no request, so it reads the team's own organization",
 };
 
@@ -126,6 +126,18 @@ describe("the team read scanner on fixture source", () => {
         "fixture.ts#site": "fixture reason",
       }),
     ).toEqual([]);
+  });
+
+  it("allowlists exactly one unscoped read per entry", () => {
+    expect(
+      fixtureFindings(
+        "await db.select().from(teams).all();\nawait db.select().from(teams).where(eq(teams.id, id)).get();",
+        { "fixture.ts#site": "fixture reason" },
+      ),
+    ).toEqual([
+      "app/fixture.ts:2 unscoped team from in site",
+      "app/fixture.ts:3 unscoped team from in site",
+    ]);
   });
 
   it("flags an allowlist entry that matches no unscoped read", () => {

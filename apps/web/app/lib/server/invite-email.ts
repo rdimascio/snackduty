@@ -77,7 +77,10 @@ export function emailInviteDeliverer(options: EmailInviteDelivererOptions): Invi
       if (addresses.length === 0) {
         throw new PermanentEmailError("Invitation recipient has no verified email address.");
       }
-      const link = new URL(delivery.inviteUrl, options.publicBaseUrl).toString();
+      const link = new URL(
+        delivery.inviteUrl,
+        delivery.linkOrigin ?? options.publicBaseUrl,
+      ).toString();
       for (const address of addresses) {
         await options.transport.send({
           to: address,

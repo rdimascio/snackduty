@@ -213,6 +213,31 @@ export async function tenantForHost(
   return (await resolveTenant(db, host, cache)) ?? fallbackTenant(db, cache);
 }
 
+/**
+ * The HTTPS origin links to an organization's pages use: its stored active
+ * primary host, never a request's `Host` header. The fallback organization
+ * returns `undefined`, so its links keep the configured public base URL,
+ * which also covers staging and test hosts.
+ */
+export async function organizationLinkOrigin(
+  db: Db,
+  organizationId: string,
+): Promise<string | undefined> {
+  if (organizationId === FALLBACK_ORGANIZATION_ID) return undefined;
+  const primary = await db
+    .select()
+    .from(organizationHostnames)
+    .where(
+      and(
+        eq(organizationHostnames.organizationId, organizationId),
+        eq(organizationHostnames.isPrimary, PRIMARY_HOSTNAME),
+        eq(organizationHostnames.status, ACTIVE),
+      ),
+    )
+    .get();
+  return primary === undefined ? undefined : `https://${primary.hostname}`;
+}
+
 export interface HostHeaderSource {
   header(name: string): string | undefined;
 }

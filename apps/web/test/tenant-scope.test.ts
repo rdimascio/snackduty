@@ -8,14 +8,14 @@ import { ballplayerHome } from "../app/ballplayer/home-page";
 import { coachHome } from "../app/coach/home-page";
 import { staticLessonCatalog } from "../app/lessons/catalog";
 import { createApplication } from "../app/lib/server/composition";
-import { identityServices } from "../app/lib/server/identity";
+import { DEV_PERSONAS, identityServices } from "../app/lib/server/identity";
+import { BALLPLAYER_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
 import { routeBrands, secureBrands } from "../app/server/brand-routing";
 import { registerRuntimePages } from "../runtime/web-surface";
 
 const SNACKDAY_HOST = "localhost:3000";
-const TEAM_NOT_FOUND = { error: "team not found" };
 const OTHER_TENANT_HOSTS = ["coach.localhost:3000", "ballplayer.localhost:3000"] as const;
 const sameOrigin = { "sec-fetch-site": "same-origin" };
 
@@ -36,26 +36,9 @@ const branded = routeBrands(config.app, { ballplayerHome, coachHome });
 await registerRuntimePages(branded);
 const app: App = await createApp({ ...config, app: secureBrands(branded) });
 
-const WRITTEN_TABLES = [
-  "teams",
-  "seasons",
-  "participants",
-  "memberships",
-  "guardian_relationships",
-  "adult_memberships",
-  "invitations",
-  "invitation_delivery_outbox",
-  "calendar_feed_tokens",
-  "event_series",
-  "event_occurrences",
-  "duty_slots",
-  "event_attendance",
-  "lesson_answers",
-] as const;
-
 async function clearState() {
   await sql.exec(
-    "DELETE FROM lesson_answers; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM duty_slots; DELETE FROM event_attendance; DELETE FROM calendar_feed_tokens; DELETE FROM event_occurrences; DELETE FROM event_series; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
+    "DELETE FROM team_write_log; DELETE FROM lesson_answers; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM duty_slots; DELETE FROM event_attendance; DELETE FROM calendar_feed_tokens; DELETE FROM event_occurrences; DELETE FROM event_series; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
 }
 
@@ -103,10 +86,30 @@ async function created<T>(response: Promise<AnyLestoResponse>): Promise<T> {
   return (await json(answered)) as T;
 }
 
+await sql.exec("CREATE TABLE team_write_log (team_id TEXT NOT NULL)");
+await sql.exec(
+  "CREATE TRIGGER team_write_audit AFTER UPDATE ON teams BEGIN INSERT INTO team_write_log (team_id) VALUES (old.id); END",
+);
+
+async function signInSecondAdult(): Promise<string> {
+  const response = await app.handle("POST", "/api/dev/sign-in", {
+    headers: { ...sameOrigin, host: SNACKDAY_HOST },
+    body: { persona: "second-adult" },
+  });
+  expect(response.status).toBe(200);
+  return header(response, "set-cookie").split(";", 1)[0] ?? "";
+}
+
+function tokenOf(inviteUrl: string | undefined): string {
+  return (inviteUrl ?? "").split("#")[1] ?? "";
+}
+
 async function snackdayTeam() {
-  const cookie = await signIn();
+  const ownerCookie = await signIn();
+  const adultCookie = await signInSecondAdult();
+  const adultPersonId = DEV_PERSONAS["second-adult"].personId;
   const on = (method: string, path: string, body?: unknown) =>
-    call(method, path, cookie, SNACKDAY_HOST, body);
+    call(method, path, ownerCookie, SNACKDAY_HOST, body);
   const { team } = await created<{ team: { id: string } }>(
     on("POST", "/api/teams", { name: "Snackday Falcons" }),
   );
@@ -142,154 +145,427 @@ async function snackdayTeam() {
       label: "Bring fruit",
     }),
   );
+  const joined = await created<{ invitation: { inviteUrl?: string } }>(
+    on("POST", `/api/teams/${team.id}/invitations`, {
+      invitedRole: "adult",
+      inviteeLabel: "Second adult",
+      recipientBinding: { kind: "confirmed_person", personId: adultPersonId },
+    }),
+  );
+  const accepted = await call("POST", "/api/invitations/accept", adultCookie, SNACKDAY_HOST, {
+    token: tokenOf(joined.invitation.inviteUrl),
+  });
+  expect(accepted.status).toBe(200);
+  const promotion = await created<{ invitation: { inviteUrl?: string } }>(
+    on("POST", `/api/teams/${team.id}/invitations`, {
+      invitedRole: "owner",
+      inviteeLabel: "Second adult as owner",
+      recipientBinding: { kind: "confirmed_person", personId: adultPersonId },
+    }),
+  );
+  const pending = await created<{ invitation: { id: string } }>(
+    on("POST", `/api/teams/${team.id}/invitations`, {
+      invitedRole: "adult",
+      inviteeLabel: "Another adult",
+      recipientBinding: { kind: "verified_email", email: "pending-adult@snackday.test" },
+    }),
+  );
+  const feed = await created<{ feed: { url: string } }>(
+    on("POST", `/api/teams/${team.id}/calendar-feed`),
+  );
+  await sql.exec("DELETE FROM team_write_log");
   return {
-    cookie,
+    ownerCookie,
+    adultCookie,
+    adultPersonId,
     teamId: team.id,
     seasonId: season.id,
     participantId: participant.participantId,
     seriesId: event.series.id,
     occurrenceId,
     slotId: dutySlot.id,
+    pendingInvitationId: pending.invitation.id,
+    promotionToken: tokenOf(promotion.invitation.inviteUrl),
+    feedPath: feed.feed.url,
   };
 }
 
 type Fixture = Awaited<ReturnType<typeof snackdayTeam>>;
 
-function readRoutes(fixture: Fixture): readonly string[] {
-  const team = `/api/teams/${fixture.teamId}`;
-  const occurrence = `${team}/occurrences/${fixture.occurrenceId}`;
-  return [
-    team,
-    `${team}/seasons/${fixture.seasonId}/roster`,
-    `${team}/events`,
-    `${team}/seasons/${fixture.seasonId}/events`,
-    `${team}/invitations`,
-    `${occurrence}/duty-slots`,
-    `${occurrence}/attendance`,
-    `${occurrence}/export`,
-    `${team}/participants/${fixture.participantId}/skill-card`,
-    `${team}/lessons/current`,
-  ];
+type Caller = "owner" | "adult" | "nobody";
+
+interface RouteCase {
+  readonly path: (fixture: Fixture) => string;
+  readonly body?: (fixture: Fixture) => unknown;
+  readonly as?: Caller;
+  readonly missing: unknown;
 }
 
-function writeRoutes(fixture: Fixture): readonly (readonly [string, string, unknown])[] {
-  const team = `/api/teams/${fixture.teamId}`;
-  const occurrence = `${team}/occurrences/${fixture.occurrenceId}`;
-  return [
-    [
-      "POST",
-      `${team}/seasons`,
-      {
+const TEAM_NOT_FOUND = { error: "team not found" };
+const PARTICIPANT_NOT_FOUND = { error: "participant not found" };
+const INVITATION_NOT_FOUND = { error: "invitation not found" };
+const FEED_NOT_FOUND = { error: "calendar feed not found" };
+const BRAND_ROUTER_NOT_FOUND = "Not Found";
+
+const team = (fixture: Fixture) => `/api/teams/${fixture.teamId}`;
+const season = (fixture: Fixture) => `${team(fixture)}/seasons/${fixture.seasonId}`;
+const occurrence = (fixture: Fixture) => `${team(fixture)}/occurrences/${fixture.occurrenceId}`;
+const slot = (fixture: Fixture) => `${occurrence(fixture)}/duty-slots/${fixture.slotId}`;
+const coCoach = (fixture: Fixture) =>
+  `${team(fixture)}/adult-members/${fixture.adultPersonId}/co-coach`;
+const pendingInvitation = (fixture: Fixture) =>
+  `${team(fixture)}/invitations/${fixture.pendingInvitationId}`;
+
+const oneGame = (title: string) => ({
+  title,
+  kind: "game",
+  schedule: {
+    timeZone: "UTC",
+    localTime: "12:00",
+    durationMinutes: 60,
+    frequency: "once",
+    startDate: dateDaysFromNow(12),
+  },
+});
+
+/**
+ * Every route that names or reaches a team, keyed by verb and registered
+ * pattern, in the order the own-host control runs them. A new team route
+ * fails `covers every registered team route` until it is listed here.
+ */
+const ROUTE_CASES: ReadonlyMap<string, RouteCase> = new Map<string, RouteCase>([
+  ["GET /api/teams/:teamId", { path: team, missing: TEAM_NOT_FOUND }],
+  [
+    "GET /api/teams/:teamId/seasons/:seasonId/roster",
+    { path: (f) => `${season(f)}/roster`, missing: TEAM_NOT_FOUND },
+  ],
+  ["GET /api/teams/:teamId/events", { path: (f) => `${team(f)}/events`, missing: TEAM_NOT_FOUND }],
+  [
+    "GET /api/teams/:teamId/seasons/:seasonId/events",
+    { path: (f) => `${season(f)}/events`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "GET /api/teams/:teamId/invitations",
+    { path: (f) => `${team(f)}/invitations`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "GET /api/teams/:teamId/occurrences/:occurrenceId/duty-slots",
+    { path: (f) => `${occurrence(f)}/duty-slots`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "GET /api/teams/:teamId/occurrences/:occurrenceId/attendance",
+    { path: (f) => `${occurrence(f)}/attendance`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "GET /api/teams/:teamId/occurrences/:occurrenceId/export",
+    { path: (f) => `${occurrence(f)}/export`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "GET /api/teams/:teamId/participants/:participantId/skill-card",
+    {
+      path: (f) => `${team(f)}/participants/${f.participantId}/skill-card`,
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "GET /api/teams/:teamId/lessons/current",
+    { path: (f) => `${team(f)}/lessons/current`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "GET /calendar/feed/:token",
+    { path: (f) => f.feedPath, as: "nobody", missing: BRAND_ROUTER_NOT_FOUND },
+  ],
+  [
+    "POST /api/teams/:teamId/seasons",
+    {
+      path: (f) => `${team(f)}/seasons`,
+      body: () => ({
         label: "Next season",
         startDate: dateDaysFromNow(70),
         endDate: dateDaysFromNow(120),
         timeZone: "UTC",
-      },
-    ],
-    [
-      "PUT",
-      `${team}/seasons/${fixture.seasonId}/lesson-age-band`,
-      { lessonAgeBand: { min: 6, max: 8 } },
-    ],
-    ["POST", `${team}/seasons/${fixture.seasonId}/participants`, { displayName: "Rowan Kid" }],
-    [
-      "POST",
-      `/api/participants/${fixture.participantId}/guardians`,
-      { displayName: "Pat Parent", relationship: "parent" },
-    ],
-    [
-      "POST",
-      `${team}/seasons/${fixture.seasonId}/events`,
-      {
-        title: "Sunday game",
-        kind: "game",
-        schedule: {
-          timeZone: "UTC",
-          localTime: "12:00",
-          durationMinutes: 60,
-          frequency: "once",
-          startDate: dateDaysFromNow(12),
-        },
-      },
-    ],
-    ["POST", `${occurrence}/cancel`, { reason: "Rain" }],
-    ["POST", `${occurrence}/duty-slots`, { label: "Bring water" }],
-    ["POST", `${occurrence}/duty-slots/${fixture.slotId}/claim`, undefined],
-    ["POST", `${occurrence}/attendance`, { participantId: fixture.participantId, status: "yes" }],
-    ["POST", `${team}/calendar-feed`, undefined],
-    [
-      "POST",
-      `${team}/invitations`,
-      {
+      }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "PUT /api/teams/:teamId/seasons/:seasonId/lesson-age-band",
+    {
+      path: (f) => `${season(f)}/lesson-age-band`,
+      body: () => ({ lessonAgeBand: { min: 6, max: 8 } }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/seasons/:seasonId/participants",
+    {
+      path: (f) => `${season(f)}/participants`,
+      body: () => ({ displayName: "Rowan Kid" }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/seasons/:seasonId/roster/import/preview",
+    {
+      path: (f) => `${season(f)}/roster/import/preview`,
+      body: () => ({ csv: "Name\nRiley Kid\n" }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/seasons/:seasonId/roster/import",
+    {
+      path: (f) => `${season(f)}/roster/import`,
+      body: () => ({ rows: [] }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/participants/:participantId/guardians",
+    {
+      path: (f) => `/api/participants/${f.participantId}/guardians`,
+      body: () => ({ displayName: "Pat Parent", relationship: "parent" }),
+      missing: PARTICIPANT_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/seasons/:seasonId/events",
+    {
+      path: (f) => `${season(f)}/events`,
+      body: () => oneGame("Sunday game"),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/events/:seriesId/update",
+    {
+      path: (f) => `${team(f)}/events/${f.seriesId}/update`,
+      body: () => oneGame("Moved game"),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/occurrences/:occurrenceId/duty-slots",
+    {
+      path: (f) => `${occurrence(f)}/duty-slots`,
+      body: () => ({ label: "Bring water" }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/occurrences/:occurrenceId/duty-slots/:slotId/claim",
+    { path: (f) => `${slot(f)}/claim`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "POST /api/teams/:teamId/occurrences/:occurrenceId/duty-slots/:slotId/release",
+    { path: (f) => `${slot(f)}/release`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "POST /api/teams/:teamId/occurrences/:occurrenceId/duty-slots/:slotId/assignment",
+    {
+      path: (f) => `${slot(f)}/assignment`,
+      body: () => ({ assigneePersonId: DEV_PERSONAS.default.personId }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/occurrences/:occurrenceId/attendance",
+    {
+      path: (f) => `${occurrence(f)}/attendance`,
+      body: (f) => ({ participantId: f.participantId, status: "yes" }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/occurrences/:occurrenceId/cancel",
+    {
+      path: (f) => `${occurrence(f)}/cancel`,
+      body: () => ({ reason: "Rain" }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/calendar-feed",
+    { path: (f) => `${team(f)}/calendar-feed`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "POST /api/teams/:teamId/calendar-feed/revoke",
+    { path: (f) => `${team(f)}/calendar-feed/revoke`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "POST /api/teams/:teamId/invitations",
+    {
+      path: (f) => `${team(f)}/invitations`,
+      body: () => ({
         invitedRole: "adult",
-        inviteeLabel: "Another adult",
-        recipientBinding: { kind: "verified_email", email: "another-adult@snackday.test" },
-      },
-    ],
-  ];
+        inviteeLabel: "Third adult",
+        recipientBinding: { kind: "verified_email", email: "third-adult@snackday.test" },
+      }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/teams/:teamId/invitations/:invitationId/resend",
+    { path: (f) => `${pendingInvitation(f)}/resend`, body: () => ({}), missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "POST /api/teams/:teamId/invitations/:invitationId/revoke",
+    { path: (f) => `${pendingInvitation(f)}/revoke`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "POST /api/teams/:teamId/adult-members/:personId/co-coach/grant",
+    { path: (f) => `${coCoach(f)}/grant`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "POST /api/teams/:teamId/adult-members/:personId/co-coach/revoke",
+    { path: (f) => `${coCoach(f)}/revoke`, missing: TEAM_NOT_FOUND },
+  ],
+  [
+    "POST /api/teams/:teamId/lessons/current/answers",
+    {
+      path: (f) => `${team(f)}/lessons/current/answers`,
+      body: (f) => ({ participantId: f.participantId, quizId: "first-question", answer: 0 }),
+      missing: TEAM_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/invitations/preview",
+    {
+      path: () => "/api/invitations/preview",
+      body: (f) => ({ token: f.promotionToken }),
+      as: "nobody",
+      missing: INVITATION_NOT_FOUND,
+    },
+  ],
+  [
+    "POST /api/invitations/accept",
+    {
+      path: () => "/api/invitations/accept",
+      body: (f) => ({ token: f.promotionToken }),
+      as: "adult",
+      missing: INVITATION_NOT_FOUND,
+    },
+  ],
+]);
+
+/** Routes that reach a team without a `:teamId` in their pattern. */
+const TEAM_REACHING_ROUTES: ReadonlySet<string> = new Set([
+  "GET /calendar/feed/:token",
+  "POST /api/participants/:participantId/guardians",
+  "POST /api/invitations/preview",
+  "POST /api/invitations/accept",
+]);
+
+function registeredTeamRoutes(): string[] {
+  return config.app
+    .routes()
+    .map((route) => `${route.method.toUpperCase()} ${route.pattern}`)
+    .filter((key) => key.includes(":teamId") || TEAM_REACHING_ROUTES.has(key))
+    .toSorted();
 }
 
-async function tableCounts(): Promise<Record<string, unknown>> {
-  const counts: Record<string, unknown> = {};
-  for (const table of WRITTEN_TABLES) {
-    counts[table] = await sql.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get();
+function cookieFor(fixture: Fixture, as: Caller = "owner"): string {
+  if (as === "nobody") return "";
+  return as === "owner" ? fixture.ownerCookie : fixture.adultCookie;
+}
+
+function send(fixture: Fixture, key: string, routeCase: RouteCase, host: string) {
+  const method = key.split(" ", 1)[0] ?? "GET";
+  return call(
+    method,
+    routeCase.path(fixture),
+    cookieFor(fixture, routeCase.as),
+    host,
+    routeCase.body?.(fixture),
+  );
+}
+
+const SNAPSHOT_TABLES = [
+  "teams",
+  "seasons",
+  "participants",
+  "memberships",
+  "guardian_relationships",
+  "adult_memberships",
+  "invitations",
+  "invitation_delivery_outbox",
+  "calendar_feed_tokens",
+  "event_series",
+  "event_occurrences",
+  "duty_slots",
+  "event_attendance",
+  "lesson_answers",
+  "team_write_log",
+] as const;
+
+async function bodyOf(response: AnyLestoResponse): Promise<unknown> {
+  const text = await textOf(response);
+  return text.startsWith("{") ? (JSON.parse(text) as unknown) : text;
+}
+
+async function snapshot(): Promise<Record<string, unknown>> {
+  const rows: Record<string, unknown> = {};
+  for (const table of SNAPSHOT_TABLES) {
+    rows[table] = await sql.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
   }
-  counts["occurrence"] = await sql
-    .prepare("SELECT status, cancelled_reason FROM event_occurrences")
-    .all();
-  counts["slots"] = await sql.prepare("SELECT assignee_person_id FROM duty_slots").all();
-  counts["seasons"] = await sql.prepare("SELECT lesson_age_band FROM seasons").all();
-  return counts;
+  return rows;
 }
 
 describe("a Snackday team requested through another tenant's host", () => {
-  it("finds the team on its own host", async () => {
+  it("covers every registered team route", () => {
+    expect(registeredTeamRoutes()).toEqual([...ROUTE_CASES.keys()].toSorted());
+  });
+
+  it("serves every route on the team's own host", async () => {
     const fixture = await snackdayTeam();
-    for (const path of readRoutes(fixture)) {
-      const response = await call("GET", path, fixture.cookie, SNACKDAY_HOST);
-      const text = await textOf(response);
+    for (const [key, routeCase] of ROUTE_CASES) {
+      const response = await send(fixture, key, routeCase, SNACKDAY_HOST);
+      const body = await bodyOf(response);
       expect({
-        path,
-        missingTeam: response.status === 404 && text.includes("team not found"),
-      }).toEqual({ path, missingTeam: false });
+        key,
+        missing:
+          response.status === 404 && JSON.stringify(body) === JSON.stringify(routeCase.missing),
+      }).toEqual({
+        key,
+        missing: false,
+      });
     }
   });
 
   for (const host of OTHER_TENANT_HOSTS) {
-    it(`answers every read on ${host} with the missing-team 404`, async () => {
+    it(`answers every route on ${host} as missing, and writes nothing, not even a lock on the team row`, async () => {
       const fixture = await snackdayTeam();
-      for (const path of readRoutes(fixture)) {
-        const response = await call("GET", path, fixture.cookie, host);
-        expect({ path, status: response.status, body: await json(response) }).toEqual({
-          path,
+      const before = await snapshot();
+      for (const [key, routeCase] of ROUTE_CASES) {
+        const response = await send(fixture, key, routeCase, host);
+        expect({ key, status: response.status, body: await bodyOf(response) }).toEqual({
+          key,
           status: 404,
-          body: TEAM_NOT_FOUND,
+          body: routeCase.missing,
         });
       }
+      expect(await snapshot()).toEqual(before);
     });
 
     it(`lists no team on ${host}`, async () => {
       const fixture = await snackdayTeam();
-      const response = await call("GET", "/api/teams", fixture.cookie, host);
+      const response = await call("GET", "/api/teams", fixture.ownerCookie, host);
       expect(response.status).toBe(200);
       expect(await json(response)).toEqual({ teams: [] });
     });
-
-    it(`answers every write on ${host} with a 404 and writes nothing`, async () => {
-      const fixture = await snackdayTeam();
-      const before = await tableCounts();
-      for (const [method, path, body] of writeRoutes(fixture)) {
-        const response = await call(method, path, fixture.cookie, host, body);
-        expect({ method, path, status: response.status, body: await json(response) }).toEqual({
-          method,
-          path,
-          status: 404,
-          body: path.startsWith("/api/participants/")
-            ? { error: "participant not found" }
-            : TEAM_NOT_FOUND,
-        });
-      }
-      expect(await tableCounts()).toEqual(before);
-    });
   }
+
+  it("answers a calendar feed as missing on a host of another organization", async () => {
+    const fixture = await snackdayTeam();
+    expect((await call("GET", fixture.feedPath, "", SNACKDAY_HOST)).status).toBe(200);
+    await sql
+      .prepare("UPDATE teams SET organization_id = ? WHERE id = ?")
+      .run([BALLPLAYER_ORGANIZATION_ID, fixture.teamId]);
+
+    const response = await call("GET", fixture.feedPath, "", SNACKDAY_HOST);
+    expect({ status: response.status, body: await bodyOf(response) }).toEqual({
+      status: 404,
+      body: FEED_NOT_FOUND,
+    });
+  });
 });

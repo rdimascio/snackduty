@@ -35,8 +35,8 @@ import {
   roleOutranks,
   teams,
 } from "./teams";
-import { requestOrganizationId } from "../../tenant/tenant";
-import type { TeamRole } from "./teams";
+import { organizationLinkOrigin, requestOrganizationId } from "../../tenant/tenant";
+import type { TeamRole, TeamScope } from "./teams";
 
 const invitationsV006 = defineTable("invitations", {
   id: text("id").primaryKey(),
@@ -426,6 +426,7 @@ function deliveryFor(
   inviter: AdultIdentity,
   token: string,
   recipient: RecipientBinding,
+  linkOrigin: string | undefined,
 ) {
   if (!isInvitedRole(row.invitedRole)) throw new Error("Invitation role is not deliverable.");
   return {
@@ -435,6 +436,7 @@ function deliveryFor(
     invitedRole: row.invitedRole,
     recipient,
     inviteUrl: inviteUrlFor(token),
+    ...(linkOrigin === undefined ? {} : { linkOrigin }),
   };
 }
 
@@ -442,8 +444,12 @@ function deliveryFor(
 // independent PostgreSQL pools. The no-op write also works on SQLite, whose
 // transactions already serialize writers. Lock before reading invitation state
 // so acceptance, rotation, revocation, and duplicate creation see committed data.
-async function lockTeamInvitations(tx: Db, teamId: string): Promise<void> {
-  await tx.update(teams).set({ id: teamId }).where(eq(teams.id, teamId)).run();
+async function lockTeamInvitations(tx: Db, scope: TeamScope): Promise<void> {
+  await tx
+    .update(teams)
+    .set({ id: scope.teamId })
+    .where(and(eq(teams.id, scope.teamId), eq(teams.organizationId, scope.organizationId)))
+    .run();
 }
 
 async function createInvitation(
@@ -463,8 +469,9 @@ async function createInvitation(
   const token = generateInviteToken();
   const tokenHash = await hashInviteToken(token);
   const scope = await requestTeamScope(db, c, c.param("teamId"));
+  const linkOrigin = await organizationLinkOrigin(db, scope.organizationId);
   const outcome = await options.outbox.transaction(async (tx, sealDelivery) => {
-    await lockTeamInvitations(tx, c.param("teamId"));
+    await lockTeamInvitations(tx, scope);
     const team = await ownedActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return null;
 
@@ -540,7 +547,14 @@ async function createInvitation(
       .returning()
       .get();
 
-    const delivery = deliveryFor(row, team.name, identity, token, input.recipientBinding);
+    const delivery = deliveryFor(
+      row,
+      team.name,
+      identity,
+      token,
+      input.recipientBinding,
+      linkOrigin,
+    );
     await tx.batch([
       await sealDelivery({
         invitationId: row.id,
@@ -598,8 +612,9 @@ async function resendInvitation(
   const token = generateInviteToken();
   const tokenHash = await hashInviteToken(token);
   const scope = await requestTeamScope(db, c, c.param("teamId"));
+  const linkOrigin = await organizationLinkOrigin(db, scope.organizationId);
   const outcome = await options.outbox.transaction(async (tx, sealDelivery) => {
-    await lockTeamInvitations(tx, c.param("teamId"));
+    await lockTeamInvitations(tx, scope);
     const team = await ownedActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return "no-team" as const;
 
@@ -665,7 +680,7 @@ async function resendInvitation(
     const rotated = await tx.select().from(invitations).where(eq(invitations.id, row.id)).get();
     if (rotated === undefined) throw new Error("Invitation disappeared during resend.");
 
-    const delivery = deliveryFor(rotated, team.name, identity, token, recipient);
+    const delivery = deliveryFor(rotated, team.name, identity, token, recipient, linkOrigin);
     await tx.batch([
       await sealDelivery({
         invitationId: rotated.id,
@@ -709,7 +724,7 @@ async function revokeInvitation(
 
   const scope = await requestTeamScope(db, c, c.param("teamId"));
   const outcome = await db.transaction(async (tx) => {
-    await lockTeamInvitations(tx, c.param("teamId"));
+    await lockTeamInvitations(tx, scope);
     const team = await ownedActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return "no-team" as const;
 
@@ -878,7 +893,7 @@ async function acceptInvitation(
       .where(eq(invitations.tokenHash, tokenHash))
       .get();
     if (candidate === undefined) return null;
-    await lockTeamInvitations(tx, candidate.teamId);
+    await lockTeamInvitations(tx, { teamId: candidate.teamId, organizationId });
     // The token may have been rotated or consumed while waiting for the lock.
     const row = await tx
       .select()
