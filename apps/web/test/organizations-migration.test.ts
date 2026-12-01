@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SEED_DIRECTORY, seedFiles } from "../app/dev/seed-database";
 import { SEED_TEAMS } from "../app/dev/seed-personas";
 import { applicationMigrations } from "../app/lib/server/composition";
+import { addSignInClaimMarkers } from "../app/lib/server/email-sign-in";
 import {
   BALLPLAYER_ORGANIZATION_ID,
   COACH_ORGANIZATION_ID,
@@ -271,9 +272,9 @@ describe("the organizations migration", () => {
     const sql = await teamsBeforeOrganizations();
     await migrateAll(sql);
 
-    expect(await new Migrator(sql, applicationMigrations, { dialect: "sqlite" }).rollback()).toBe(
-      createOrganizations.version,
-    );
+    const migrator = new Migrator(sql, applicationMigrations, { dialect: "sqlite" });
+    expect(await migrator.rollback()).toBe(addSignInClaimMarkers.version);
+    expect(await migrator.rollback()).toBe(createOrganizations.version);
 
     expect(await columnNames(sql, "teams")).toEqual([
       "id",
