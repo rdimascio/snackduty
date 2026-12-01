@@ -869,7 +869,7 @@ export function registerErasureRoutes(app: Lesto, options: ErasureRouteOptions) 
           eraseAccountOnce(db, actor, {
             nowIso,
             firstTry,
-            lockRead: false,
+            lockRead: options.sql.dialect === "postgres",
           }),
         ),
       );
