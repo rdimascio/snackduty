@@ -4,14 +4,20 @@ import { skillEventSchema, taxonomyV0 } from "@snackday/skill-engine";
 import type { SkillEvent } from "@snackday/skill-engine";
 
 import type { Clock, SessionService as Sessions } from "../lib/server/application-contracts";
+import { EvidenceChangedError, proofGuard, runGuardedBatch } from "../lib/server/authorization";
+import { EVIDENCE_CHANGED, retryGuardedWrite } from "../lib/server/guarded-retry";
 import { authenticatedAdult } from "../lib/server/identity";
 import { requestTeamScope, teamAccess } from "../lib/server/teams";
-import { mayManageParticipant } from "../lessons/lessons";
+import type { TeamScope } from "../lib/server/teams";
+import { isForeignKeyViolation, isUniqueViolation } from "../lib/server/unique-violation";
+import { participantManageProof } from "../lessons/lessons";
 import {
-  appendSkillEvents,
+  firstTakenIndex,
   isCheckPassedShapedId,
+  planSkillEvents,
   playerIdFor,
-  SkillEventInsertConflict,
+  SKILL_EVENTS_PRIMARY_KEY,
+  skillEventInserts,
 } from "../skills/skill-events";
 import { seedEventIdStem } from "./seed-event-ids";
 
@@ -70,34 +76,98 @@ export function parseDevSkillEventBatch(
   return { ok: true, events };
 }
 
+type SeedOutcome =
+  | { readonly kind: "team_not_found" }
+  | { readonly kind: "participant_not_found" }
+  | { readonly kind: "invalid"; readonly error: string }
+  | { readonly kind: "conflict"; readonly index: number }
+  | { readonly kind: "recorded"; readonly recorded: number; readonly duplicates: number };
+
+const lostInsertRace = (error: unknown) =>
+  isUniqueViolation(error, SKILL_EVENTS_PRIMARY_KEY.table, SKILL_EVENTS_PRIMARY_KEY.index);
+
+const childErased = (error: unknown) =>
+  isForeignKeyViolation(error, [SKILL_EVENTS_PRIMARY_KEY.table]);
+
+/** The event a lost insert race took, kept so the re-authorized attempt answers its 409. */
+interface InsertRace {
+  takenIndex: number | undefined;
+}
+
+async function seedOnce(
+  c: Context<typeof DEV_SKILL_EVENTS_PATH>,
+  options: DevSkillEventOptions,
+  scope: TeamScope,
+  personId: string,
+  race: InsertRace,
+): Promise<SeedOutcome | typeof EVIDENCE_CHANGED> {
+  const { db } = options;
+  const participantId = c.param("participantId");
+  const access = await teamAccess(db, scope, personId);
+  if (access === undefined) return { kind: "team_not_found" };
+  const participantProof = await participantManageProof(db, personId, scope, participantId);
+  if (participantProof === undefined) return { kind: "participant_not_found" };
+  if (race.takenIndex !== undefined) return { kind: "conflict", index: race.takenIndex };
+  const nowMs = options.clock();
+  const batch = parseDevSkillEventBatch(c.req.body, participantId, nowMs);
+  if (!batch.ok) return { kind: "invalid", error: batch.error };
+  const plan = await planSkillEvents(db, participantId, batch.events);
+  if (!plan.ok) return { kind: "conflict", index: plan.conflictIndex };
+  const recorded: SeedOutcome = {
+    kind: "recorded",
+    recorded: plan.fresh.length,
+    duplicates: plan.duplicates,
+  };
+  if (plan.fresh.length === 0) return recorded;
+  try {
+    await runGuardedBatch(
+      db,
+      proofGuard(access.proof, participantProof),
+      skillEventInserts(participantId, plan.fresh, nowMs),
+    );
+  } catch (error) {
+    if (error instanceof EvidenceChangedError || childErased(error)) return EVIDENCE_CHANGED;
+    if (!lostInsertRace(error)) throw error;
+    race.takenIndex = await firstTakenIndex(db, plan.fresh);
+    return EVIDENCE_CHANGED;
+  }
+  return recorded;
+}
+
 async function seedSkillEvents(
   c: Context<typeof DEV_SKILL_EVENTS_PATH>,
   options: DevSkillEventOptions,
 ) {
-  const identity = await authenticatedAdult(options.db, options.sessions, c.header("cookie"));
+  const { db, sessions } = options;
+  const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json({ error: "authentication required" }, 401);
-  const personId = identity.person.id;
-  const participantId = c.param("participantId");
-  const conflict = (index: number) =>
-    c.json({ error: `event ${index} conflicts with an existing or reserved event id` }, 409);
-  const scope = await requestTeamScope(options.db, c, c.param("teamId"));
-  try {
-    return await options.db.transaction(async (tx) => {
-      const access = await teamAccess(tx, scope, personId);
-      if (access === undefined) return c.json({ error: "team not found" }, 404);
-      if (!(await mayManageParticipant(tx, personId, scope, participantId))) {
-        return c.json({ error: "participant not found" }, 404);
-      }
-      const nowMs = options.clock();
-      const batch = parseDevSkillEventBatch(c.req.body, participantId, nowMs);
-      if (!batch.ok) return c.json({ error: batch.error }, 400);
-      const outcome = await appendSkillEvents(tx, participantId, batch.events, nowMs);
-      if (!outcome.ok) return conflict(outcome.conflictIndex);
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
+  const race: InsertRace = { takenIndex: undefined };
+  const result = await retryGuardedWrite(
+    identity,
+    () => authenticatedAdult(db, sessions, c.header("cookie")),
+    (actor) => seedOnce(c, options, scope, actor.person.id, race),
+  );
+  if (!result.done) {
+    return result.kind === "unauthenticated"
+      ? c.json({ error: "authentication required" }, 401)
+      : c.json({ error: "team not found" }, 404);
+  }
+  const outcome = result.value;
+  switch (outcome.kind) {
+    case "team_not_found":
+      return c.json({ error: "team not found" }, 404);
+    case "participant_not_found":
+      return c.json({ error: "participant not found" }, 404);
+    case "invalid":
+      return c.json({ error: outcome.error }, 400);
+    case "conflict":
+      return c.json(
+        { error: `event ${outcome.index} conflicts with an existing or reserved event id` },
+        409,
+      );
+    case "recorded":
       return c.json({ recorded: outcome.recorded, duplicates: outcome.duplicates });
-    });
-  } catch (error) {
-    if (error instanceof SkillEventInsertConflict) return conflict(error.conflictIndex);
-    throw error;
   }
 }
 
