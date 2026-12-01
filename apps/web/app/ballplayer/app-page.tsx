@@ -6,6 +6,7 @@ import BallplayerSessionIsland from "../islands/ballplayer-session";
 import { lessonServicesFrom } from "../lessons/lessons";
 import { appServices } from "../lib/server/app-services";
 import { authenticatedAdult } from "../lib/server/identity";
+import { requestOrganizationId } from "../tenant/tenant";
 import { PlayerCard } from "./player-card";
 import { ballplayerCard } from "./real-player";
 import { loadReadablePlayers } from "./readable-players";
@@ -26,7 +27,11 @@ const load = async (c: Context<BallplayerAppPath>): Promise<BallplayerAppData> =
   const adultName = identity.person.displayName;
   if (lessonServicesFrom(c) === undefined) return { state: "cards-off", adultName };
   try {
-    const players = await loadReadablePlayers(services.db, identity.person.id);
+    const players = await loadReadablePlayers(
+      services.db,
+      identity.person.id,
+      await requestOrganizationId(services.db, c),
+    );
     if (players.length === 0) return { state: "empty", adultName };
     const now = services.clock();
     return {

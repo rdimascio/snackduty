@@ -5,7 +5,7 @@ import type { SkillEvent } from "@snackday/skill-engine";
 
 import type { Clock, SessionService as Sessions } from "../lib/server/application-contracts";
 import { authenticatedAdult } from "../lib/server/identity";
-import { teamAccess } from "../lib/server/teams";
+import { requestTeamScope, teamAccess } from "../lib/server/teams";
 import { mayManageParticipant } from "../lessons/lessons";
 import {
   appendSkillEvents,
@@ -80,11 +80,12 @@ async function seedSkillEvents(
   const participantId = c.param("participantId");
   const conflict = (index: number) =>
     c.json({ error: `event ${index} conflicts with an existing or reserved event id` }, 409);
+  const scope = await requestTeamScope(options.db, c, c.param("teamId"));
   try {
     return await options.db.transaction(async (tx) => {
-      const access = await teamAccess(tx, c.param("teamId"), personId);
+      const access = await teamAccess(tx, scope, personId);
       if (access === undefined) return c.json({ error: "team not found" }, 404);
-      if (!(await mayManageParticipant(tx, personId, access.team.id, participantId))) {
+      if (!(await mayManageParticipant(tx, personId, scope, participantId))) {
         return c.json({ error: "participant not found" }, 404);
       }
       const nowMs = options.clock();

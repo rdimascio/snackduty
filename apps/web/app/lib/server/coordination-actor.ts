@@ -8,6 +8,7 @@ import { accounts, people } from "./identity";
 const applicationActorSchema = z.strictObject({
   accountId: z.string().trim().min(1),
   personId: z.string().trim().min(1),
+  organizationId: z.string().trim().min(1),
 });
 
 /** Revalidate the exact session-resolved account/person pair against current rows. */

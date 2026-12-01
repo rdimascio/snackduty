@@ -5,6 +5,7 @@ import { authorizeTeamOperation } from "../lib/server/authorization";
 import { authenticatedAdult } from "../lib/server/identity";
 import { listAccessibleTeams, loadRoster } from "../lib/server/team-reads";
 import type { RosterEntry } from "../lib/server/team-reads";
+import type { TeamScope } from "../lib/server/teams";
 import { mayReadParticipantCard } from "../lessons/lessons";
 import { ageOn, localDateIn } from "./age";
 
@@ -80,7 +81,7 @@ export function playerCardHref(teamId: string, participantId: string, seasonId: 
 async function viewerChildren(
   db: Db,
   personId: string,
-  teamId: string,
+  scope: TeamScope,
   seasonId: string,
   canManage: boolean,
   entries: readonly RosterEntry[],
@@ -90,9 +91,10 @@ async function viewerChildren(
   for (const entry of entries) {
     if (
       await authorizeTeamOperation(db, personId, "participant.read", {
-        teamId,
+        teamId: scope.teamId,
         seasonId,
         participantId: entry.participantId,
+        organizationId: scope.organizationId,
       })
     )
       visible.push(entry);
@@ -103,12 +105,13 @@ async function viewerChildren(
 async function rosterChildren(
   services: AppServices,
   personId: string,
-  target: { teamId: string; seasonId: string; timeZone: string; canManage: boolean },
+  target: TeamScope & { seasonId: string; timeZone: string; canManage: boolean },
   cardsEnabled: boolean,
 ): Promise<RosterChild[]> {
+  const scope = { teamId: target.teamId, organizationId: target.organizationId };
   const entries = await loadRoster(
     services.db,
-    target.teamId,
+    scope,
     target.seasonId,
     { personId, access: target.canManage ? "manage" : "read" },
     services.clock,
@@ -116,7 +119,7 @@ async function rosterChildren(
   const visible = await viewerChildren(
     services.db,
     personId,
-    target.teamId,
+    scope,
     target.seasonId,
     target.canManage,
     entries,
@@ -127,7 +130,7 @@ async function rosterChildren(
     const age = entry.birthDate === undefined ? undefined : ageOn(entry.birthDate, today);
     const cardReadable =
       cardsEnabled &&
-      (await mayReadParticipantCard(services.db, personId, target.teamId, entry.participantId));
+      (await mayReadParticipantCard(services.db, personId, scope, entry.participantId));
     children.push({
       participantId: entry.participantId,
       displayName: entry.displayName,
@@ -149,6 +152,7 @@ async function rosterChildren(
 export async function loadRosterPage(
   services: AppServices,
   cookie: string | undefined,
+  organizationId: string,
   selection: RosterSelection,
   cardsEnabled: boolean,
 ): Promise<RosterPageData> {
@@ -156,7 +160,7 @@ export async function loadRosterPage(
   if (identity === undefined) return { state: "signed-out" };
   const personId = identity.person.id;
 
-  const accessible = await listAccessibleTeams(services.db, personId);
+  const accessible = await listAccessibleTeams(services.db, personId, organizationId);
   const picked =
     selection.teamId === undefined
       ? accessible[0]
@@ -192,7 +196,13 @@ export async function loadRosterPage(
     const children = await rosterChildren(
       services,
       personId,
-      { teamId: picked.team.id, seasonId: season.id, timeZone: season.timeZone, canManage },
+      {
+        teamId: picked.team.id,
+        organizationId,
+        seasonId: season.id,
+        timeZone: season.timeZone,
+        canManage,
+      },
       cardsEnabled,
     );
     return { ...selected, state: "roster", season: seasonChoice, children };

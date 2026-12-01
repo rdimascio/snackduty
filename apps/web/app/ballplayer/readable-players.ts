@@ -6,8 +6,18 @@ import { readPlayerCards } from "../skills/skill-card";
 import type { PlayerCard } from "../skills/skill-card";
 import type { CardViewer, ReadablePlayer } from "./real-player";
 
-async function viewerOf(tx: Db, personId: string, card: PlayerCard): Promise<CardViewer> {
-  return (await mayManageParticipant(tx, personId, card.teamId, card.participantId))
+async function viewerOf(
+  tx: Db,
+  personId: string,
+  organizationId: string,
+  card: PlayerCard,
+): Promise<CardViewer> {
+  return (await mayManageParticipant(
+    tx,
+    personId,
+    { teamId: card.teamId, organizationId },
+    card.participantId,
+  ))
     ? "guardian"
     : "coach";
 }
@@ -15,11 +25,15 @@ async function viewerOf(tx: Db, personId: string, card: PlayerCard): Promise<Car
 export async function loadReadablePlayers(
   db: Db,
   personId: string,
+  organizationId: string,
 ): Promise<readonly ReadablePlayer[]> {
-  const cards = await readPlayerCards({ db }, personId);
+  const cards = await readPlayerCards({ db }, personId, organizationId);
   if (cards.length === 0) return [];
   const teamNames = new Map<string, string>(
-    (await listAccessibleTeams(db, personId)).map(({ team }) => [team.id, team.name]),
+    (await listAccessibleTeams(db, personId, organizationId)).map(({ team }) => [
+      team.id,
+      team.name,
+    ]),
   );
   const players: ReadablePlayer[] = [];
   for (const card of cards) {
@@ -29,7 +43,7 @@ export async function loadReadablePlayers(
       participantId: card.participantId,
       label: card.label,
       teamName,
-      viewer: await viewerOf(db, personId, card),
+      viewer: await viewerOf(db, personId, organizationId, card),
       card: card.card,
     });
   }

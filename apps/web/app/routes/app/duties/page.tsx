@@ -8,6 +8,7 @@ import { loadDutiesPage } from "../../../duties/duties-data";
 import type { DutiesPageData, SeasonChoice } from "../../../duties/duties-data";
 import DutiesBoardIsland from "../../../islands/duties-board";
 import { appServices } from "../../../lib/server/app-services";
+import { requestOrganizationId } from "../../../tenant/tenant";
 import { NotFoundState } from "../../not-found";
 
 function selectionValue(value: string | undefined): string | undefined {
@@ -18,10 +19,17 @@ function selectionValue(value: string | undefined): string | undefined {
 const load = async (c: Context<"/app/duties">): Promise<DutiesPageData> => {
   const teamId = selectionValue(c.query("team"));
   const seasonId = selectionValue(c.query("season"));
-  const data = await loadDutiesPage(appServices(c), c.header("cookie"), {
-    ...(teamId === undefined ? {} : { teamId }),
-    ...(seasonId === undefined ? {} : { seasonId }),
-  });
+  const services = appServices(c);
+  if (services === undefined) return { state: "signed-out" };
+  const data = await loadDutiesPage(
+    services,
+    c.header("cookie"),
+    await requestOrganizationId(services.db, c),
+    {
+      ...(teamId === undefined ? {} : { teamId }),
+      ...(seasonId === undefined ? {} : { seasonId }),
+    },
+  );
   if (data.state === "not-found") c.status(404);
   return data;
 };

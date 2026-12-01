@@ -29,6 +29,7 @@ import {
 } from "../app/lessons/lesson-answers";
 import { formatLessonDuration } from "../app/lessons/lesson-card";
 import { lessonServices, recordLessonAnswer } from "../app/lessons/lessons";
+import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { parseReelCatalog, parseReelEpisode } from "../app/lessons/reel-contract";
 import { writeSeasonLessonAgeBand } from "../app/lib/server/teams";
 import { createApplication } from "../app/lib/server/composition";
@@ -914,10 +915,11 @@ describe("lesson review follow-ups", () => {
       catalog: staticLessonCatalog(vendoredLessons),
     });
     const input = { participantId: casey, quizId: first.id, answer: first.answer };
+    const scope = { teamId, organizationId: SNACKDAY_ORGANIZATION_ID };
 
     const outcomes = await Promise.all([
-      recordLessonAnswer(services, personId, teamId, input),
-      recordLessonAnswer(services, personId, teamId, input),
+      recordLessonAnswer(services, personId, scope, input),
+      recordLessonAnswer(services, personId, scope, input),
     ]);
     expect(outcomes.map((outcome) => outcome.ok)).toEqual([true, true]);
     const rows = (await sql

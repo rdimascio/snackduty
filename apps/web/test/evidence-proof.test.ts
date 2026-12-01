@@ -14,7 +14,7 @@ import {
 } from "../app/lib/server/authorization";
 import type { AuthorizationTarget, EvidenceProof } from "../app/lib/server/authorization";
 import { applicationMigrations } from "../app/lib/server/composition";
-import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
+import { COACH_ORGANIZATION_ID, SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 
 const NOW = "2026-11-24T12:00:00.000Z";
 const TEAM = "team_proof";
@@ -144,6 +144,26 @@ const MUTATIONS: readonly Mutation[] = [
     sql: `UPDATE teams SET created_by_person_id = '${PEOPLE.adult}' WHERE id = '${TEAM}'`,
   },
   { name: "team deleted", sql: `DELETE FROM teams WHERE id = '${TEAM}'` },
+  ...[TEAM, SOLO_TEAM].map((teamId) => ({
+    name: `${teamId} moved to another organization`,
+    sql: `UPDATE teams SET organization_id = '${COACH_ORGANIZATION_ID}' WHERE id = '${teamId}'`,
+  })),
+  {
+    name: "organization archived",
+    sql: `UPDATE organizations SET status = 'archived' WHERE id = '${SNACKDAY_ORGANIZATION_ID}'`,
+  },
+  {
+    name: "organization suspended",
+    sql: `UPDATE organizations SET status = 'suspended' WHERE id = '${SNACKDAY_ORGANIZATION_ID}'`,
+  },
+  {
+    name: "organization given another id",
+    sql: `UPDATE organizations SET id = 'org_proof_renamed' WHERE id = '${SNACKDAY_ORGANIZATION_ID}'`,
+  },
+  {
+    name: "organization deleted",
+    sql: `DELETE FROM organizations WHERE id = '${SNACKDAY_ORGANIZATION_ID}'`,
+  },
   { name: "season archived", sql: `UPDATE seasons SET status = 'archived' WHERE id = '${SEASON}'` },
   {
     name: "season moved to another team",
@@ -230,7 +250,9 @@ const MUTATIONS: readonly Mutation[] = [
   },
 ];
 
-const season = { teamId: TEAM, seasonId: SEASON };
+const ORGANIZATION = SNACKDAY_ORGANIZATION_ID;
+const team = { teamId: TEAM, organizationId: ORGANIZATION };
+const season = { ...team, seasonId: SEASON };
 const child = { ...season, participantId: CHILD };
 
 interface AllowedCase {
@@ -240,20 +262,29 @@ interface AllowedCase {
 }
 
 const ALLOWED_CASES: readonly AllowedCase[] = [
-  { actor: "adult", permission: "team.read", target: { teamId: TEAM } },
-  { actor: "guardian", permission: "team.read", target: { teamId: TEAM } },
+  { actor: "adult", permission: "team.read", target: team },
+  { actor: "guardian", permission: "team.read", target: team },
   { actor: "adult", permission: "season.read", target: season },
-  { actor: "owner", permission: "team.operations.manage", target: { teamId: TEAM } },
-  { actor: "coach", permission: "team.operations.manage", target: { teamId: TEAM } },
+  { actor: "owner", permission: "team.operations.manage", target: team },
+  { actor: "coach", permission: "team.operations.manage", target: team },
   { actor: "coach", permission: "team.operations.manage", target: season },
   { actor: "owner", permission: "participant.manage", target: child },
   { actor: "coach", permission: "participant.manage", target: child },
   { actor: "guardian", permission: "participant.manage", target: child },
-  { actor: "solo", permission: "team.operations.manage", target: { teamId: SOLO_TEAM } },
+  {
+    actor: "solo",
+    permission: "team.operations.manage",
+    target: { teamId: SOLO_TEAM, organizationId: ORGANIZATION },
+  },
   {
     actor: "solo",
     permission: "participant.manage",
-    target: { teamId: SOLO_TEAM, seasonId: SOLO_SEASON, participantId: CHILD },
+    target: {
+      teamId: SOLO_TEAM,
+      seasonId: SOLO_SEASON,
+      participantId: CHILD,
+      organizationId: ORGANIZATION,
+    },
   },
 ];
 
@@ -336,6 +367,49 @@ describe("the evidence proof fails whenever a single-row change flips the policy
     });
   }
 
+  it("denies every allowed case, and breaks its proof, when the team or organization leaves scope", async () => {
+    const scopeMutations = MUTATIONS.filter(
+      (mutation) =>
+        mutation.name.includes("organization") &&
+        (!mutation.name.includes("moved") || mutation.name.startsWith(TEAM + " ")),
+    );
+    expect(scopeMutations.map((mutation) => mutation.name)).toEqual([
+      `${TEAM} moved to another organization`,
+      "organization archived",
+      "organization suspended",
+      "organization given another id",
+      "organization deleted",
+    ]);
+    const nonSolo = ALLOWED_CASES.filter((allowed) => allowed.actor !== "solo");
+    for (const allowed of nonSolo) {
+      const before = await decide(allowed.actor, allowed.permission, allowed.target);
+      const proof = before.evidence?.proof ?? [];
+      for (const mutation of scopeMutations) {
+        await underMutation(mutation, async () => {
+          const after = await decide(allowed.actor, allowed.permission, allowed.target);
+          expect({ mutation: mutation.name, allowed: after.allowed }).toEqual({
+            mutation: mutation.name,
+            allowed: false,
+          });
+          expect({ mutation: mutation.name, holds: await proofHolds(proof) }).toEqual({
+            mutation: mutation.name,
+            holds: false,
+          });
+        });
+      }
+    }
+  });
+
+  it("loads no evidence for a team requested through another organization", async () => {
+    for (const allowed of ALLOWED_CASES) {
+      const elsewhere = { ...allowed.target, organizationId: COACH_ORGANIZATION_ID };
+      expect(await decide(allowed.actor, allowed.permission, elsewhere)).toEqual({
+        evidence: undefined,
+        allowed: false,
+      });
+    }
+  });
+
   it("covers a team creator who holds no adult membership row", async () => {
     expect(
       await sql
@@ -356,7 +430,7 @@ function revokedHistorySql(index: number): readonly string[] {
 }
 
 async function attendanceProofParamCount(actor: Actor): Promise<number> {
-  const targets: readonly AuthorizationTarget[] = [{ teamId: TEAM }, season, child];
+  const targets: readonly AuthorizationTarget[] = [team, season, child];
   const proofs: EvidenceProof[] = [];
   for (const target of targets) {
     const evidence = await authorizationContext(db, PEOPLE[actor], target);

@@ -29,6 +29,7 @@ import {
 import { z } from "zod";
 
 import { activeApplicationActor } from "./coordination-actor";
+import { requestOrganizationId } from "../../tenant/tenant";
 import type {
   CoordinationOperations,
   CoordinationResult,
@@ -188,11 +189,16 @@ export function createAttendanceOperations(
         if (actor === undefined) {
           return operationError(401, "authentication_required", "authentication required");
         }
-        const access = await teamAccess(db, teamId, actor.personId);
+        const access = await teamAccess(
+          db,
+          { teamId, organizationId: actor.organizationId },
+          actor.personId,
+        );
         if (access === undefined) return operationError(404, "team_not_found", "team not found");
         const found = await activeOccurrenceForOperation(db, actor.personId, "season.read", {
           teamId: access.team.id,
           occurrenceId,
+          organizationId: actor.organizationId,
         });
         if (found === undefined) return operationError(404, "event_not_found", "event not found");
         const proofs: readonly EvidenceProof[] = [access.proof, found.proof];
@@ -212,6 +218,7 @@ export function createAttendanceOperations(
         authorizedTeamOperationProof(db, personId, "participant.manage", {
           ...roster,
           participantId: input.participantId,
+          organizationId: actor.organizationId,
         });
       const firstParticipantProof =
         participant === undefined ? undefined : await participantProof(actor.personId);
@@ -277,11 +284,17 @@ export function createAttendanceOperations(
       if (actor === undefined) {
         return operationError(401, "authentication_required", "authentication required");
       }
-      const access = await teamAccess(db, target.data.teamId, actor.personId);
+      const { organizationId } = actor;
+      const access = await teamAccess(
+        db,
+        { teamId: target.data.teamId, organizationId },
+        actor.personId,
+      );
       if (access === undefined) return operationError(404, "team_not_found", "team not found");
       const found = await activeOccurrenceForOperation(db, actor.personId, "season.read", {
         teamId: access.team.id,
         occurrenceId: target.data.occurrenceId,
+        organizationId,
       });
       if (found === undefined) return operationError(404, "event_not_found", "event not found");
 
@@ -298,6 +311,7 @@ export function createAttendanceOperations(
             teamId: access.team.id,
             seasonId: found.series.seasonId,
             participantId: row.participantId,
+            organizationId,
           })
         ) {
           readableRows.push(row);
@@ -338,6 +352,7 @@ export function createAttendanceOperations(
             teamId: access.team.id,
             seasonId: found.series.seasonId,
             participantId: participant.id,
+            organizationId,
           })
         ) {
           manageableParticipants.push(participant);
@@ -402,7 +417,11 @@ async function recordAttendance(
 
   const input = c.valid(attendanceInputSchema);
   const outcome = await createAttendanceOperations({ db, clock }).recordAttendance(
-    { accountId: identity.account.id, personId: identity.person.id },
+    {
+      accountId: identity.account.id,
+      personId: identity.person.id,
+      organizationId: await requestOrganizationId(db, c),
+    },
     { teamId: c.param("teamId"), occurrenceId: c.param("occurrenceId"), input },
   );
   if (!outcome.ok) {
@@ -430,7 +449,11 @@ async function readAttendance(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const outcome = await createAttendanceOperations({ db, clock }).readAttendance(
-    { accountId: identity.account.id, personId: identity.person.id },
+    {
+      accountId: identity.account.id,
+      personId: identity.person.id,
+      organizationId: await requestOrganizationId(db, c),
+    },
     { teamId: c.param("teamId"), occurrenceId: c.param("occurrenceId") },
   );
   if (!outcome.ok) return c.json({ error: outcome.body.error }, outcome.status);

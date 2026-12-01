@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 
 import { createApplication } from "../app/lib/server/composition";
 import { identityServices } from "../app/lib/server/identity";
+import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
 import { CopyField } from "../app/team/copy-field";
@@ -316,27 +317,63 @@ describe("/app/team page", () => {
 describe("Team page server reads", () => {
   it("lists members only for adults who can read the team", async () => {
     const { teamId } = await scenario("adult");
-    const members = await loadTeamMembers(db, teamId, OWNER_PERSON_ID);
+    const members = await loadTeamMembers(
+      db,
+      { teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
+      OWNER_PERSON_ID,
+    );
     expect(members?.map((member) => [member.personId, member.role])).toStrictEqual([
       [OWNER_PERSON_ID, "owner"],
       [SECOND_PERSON_ID, "adult"],
     ]);
     await sql.exec("DELETE FROM adult_memberships;");
-    expect(await loadTeamMembers(db, teamId, SECOND_PERSON_ID)).toBeUndefined();
+    expect(
+      await loadTeamMembers(
+        db,
+        { teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
+        SECOND_PERSON_ID,
+      ),
+    ).toBeUndefined();
   });
 
   it("keeps invitations to owners", async () => {
     const { teamId } = await scenario("coach");
-    expect(await loadTeamInvitations(db, teamId, OWNER_PERSON_ID, clock)).toStrictEqual([]);
-    expect(await loadTeamInvitations(db, teamId, SECOND_PERSON_ID, clock)).toBeUndefined();
+    expect(
+      await loadTeamInvitations(
+        db,
+        { teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
+        OWNER_PERSON_ID,
+        clock,
+      ),
+    ).toStrictEqual([]);
+    expect(
+      await loadTeamInvitations(
+        db,
+        { teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
+        SECOND_PERSON_ID,
+        clock,
+      ),
+    ).toBeUndefined();
   });
 
   it("reports the calendar feed only to an adult who can read the team", async () => {
     const { teamId } = await scenario();
-    expect(await loadCalendarFeedStatus(db, teamId, OWNER_PERSON_ID)).toStrictEqual({
+    expect(
+      await loadCalendarFeedStatus(
+        db,
+        { teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
+        OWNER_PERSON_ID,
+      ),
+    ).toStrictEqual({
       active: false,
     });
-    expect(await loadCalendarFeedStatus(db, teamId, SECOND_PERSON_ID)).toBeUndefined();
+    expect(
+      await loadCalendarFeedStatus(
+        db,
+        { teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
+        SECOND_PERSON_ID,
+      ),
+    ).toBeUndefined();
   });
 });
 
@@ -461,7 +498,13 @@ describe("Team page island actions against the real API", () => {
     if (!first.ok) throw new Error(first.message);
     expect(first.value.path).toMatch(/^\/calendar\/feed\//u);
     expect((await app.handle("GET", first.value.path, {})).status).toBe(200);
-    expect(await loadCalendarFeedStatus(db, teamId, SECOND_PERSON_ID)).toStrictEqual({
+    expect(
+      await loadCalendarFeedStatus(
+        db,
+        { teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
+        SECOND_PERSON_ID,
+      ),
+    ).toStrictEqual({
       active: true,
     });
 

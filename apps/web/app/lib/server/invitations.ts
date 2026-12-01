@@ -31,10 +31,12 @@ import {
   grantedAccess,
   ownedActiveTeam,
   projectTeam,
+  requestTeamScope,
   roleOutranks,
   teams,
 } from "./teams";
-import type { TeamRole } from "./teams";
+import { organizationLinkOrigin, requestOrganizationId } from "../../tenant/tenant";
+import type { TeamRole, TeamScope } from "./teams";
 
 const invitationsV006 = defineTable("invitations", {
   id: text("id").primaryKey(),
@@ -424,6 +426,7 @@ function deliveryFor(
   inviter: AdultIdentity,
   token: string,
   recipient: RecipientBinding,
+  linkOrigin: string | undefined,
 ) {
   if (!isInvitedRole(row.invitedRole)) throw new Error("Invitation role is not deliverable.");
   return {
@@ -433,6 +436,7 @@ function deliveryFor(
     invitedRole: row.invitedRole,
     recipient,
     inviteUrl: inviteUrlFor(token),
+    ...(linkOrigin === undefined ? {} : { linkOrigin }),
   };
 }
 
@@ -440,8 +444,12 @@ function deliveryFor(
 // independent PostgreSQL pools. The no-op write also works on SQLite, whose
 // transactions already serialize writers. Lock before reading invitation state
 // so acceptance, rotation, revocation, and duplicate creation see committed data.
-async function lockTeamInvitations(tx: Db, teamId: string): Promise<void> {
-  await tx.update(teams).set({ id: teamId }).where(eq(teams.id, teamId)).run();
+async function lockTeamInvitations(tx: Db, scope: TeamScope): Promise<void> {
+  await tx
+    .update(teams)
+    .set({ id: scope.teamId })
+    .where(and(eq(teams.id, scope.teamId), eq(teams.organizationId, scope.organizationId)))
+    .run();
 }
 
 async function createInvitation(
@@ -460,9 +468,11 @@ async function createInvitation(
   const input = c.valid(createInvitationInputSchema);
   const token = generateInviteToken();
   const tokenHash = await hashInviteToken(token);
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
+  const linkOrigin = await organizationLinkOrigin(db, scope.organizationId);
   const outcome = await options.outbox.transaction(async (tx, sealDelivery) => {
-    await lockTeamInvitations(tx, c.param("teamId"));
-    const team = await ownedActiveTeam(tx, c.param("teamId"), identity.person.id);
+    await lockTeamInvitations(tx, scope);
+    const team = await ownedActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return null;
 
     if (input.participantId !== undefined) {
@@ -537,7 +547,14 @@ async function createInvitation(
       .returning()
       .get();
 
-    const delivery = deliveryFor(row, team.name, identity, token, input.recipientBinding);
+    const delivery = deliveryFor(
+      row,
+      team.name,
+      identity,
+      token,
+      input.recipientBinding,
+      linkOrigin,
+    );
     await tx.batch([
       await sealDelivery({
         invitationId: row.id,
@@ -594,9 +611,11 @@ async function resendInvitation(
 
   const token = generateInviteToken();
   const tokenHash = await hashInviteToken(token);
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
+  const linkOrigin = await organizationLinkOrigin(db, scope.organizationId);
   const outcome = await options.outbox.transaction(async (tx, sealDelivery) => {
-    await lockTeamInvitations(tx, c.param("teamId"));
-    const team = await ownedActiveTeam(tx, c.param("teamId"), identity.person.id);
+    await lockTeamInvitations(tx, scope);
+    const team = await ownedActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return "no-team" as const;
 
     const row = await tx
@@ -661,7 +680,7 @@ async function resendInvitation(
     const rotated = await tx.select().from(invitations).where(eq(invitations.id, row.id)).get();
     if (rotated === undefined) throw new Error("Invitation disappeared during resend.");
 
-    const delivery = deliveryFor(rotated, team.name, identity, token, recipient);
+    const delivery = deliveryFor(rotated, team.name, identity, token, recipient, linkOrigin);
     await tx.batch([
       await sealDelivery({
         invitationId: rotated.id,
@@ -703,9 +722,10 @@ async function revokeInvitation(
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
 
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
   const outcome = await db.transaction(async (tx) => {
-    await lockTeamInvitations(tx, c.param("teamId"));
-    const team = await ownedActiveTeam(tx, c.param("teamId"), identity.person.id);
+    await lockTeamInvitations(tx, scope);
+    const team = await ownedActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return "no-team" as const;
 
     const row = await tx
@@ -761,7 +781,11 @@ async function listInvitations(
   // this list identically (pending invite links included). An adult-role
   // member's reads are team + roster only — for them, as for strangers, this
   // answers the hiding 404, so pending links never reach read-only adults.
-  const team = await ownedActiveTeam(db, c.param("teamId"), identity.person.id);
+  const team = await ownedActiveTeam(
+    db,
+    await requestTeamScope(db, c, c.param("teamId")),
+    identity.person.id,
+  );
   if (team === undefined) return c.json(teamNotFound, 404);
 
   const rows = await db.select().from(invitations).where(eq(invitations.teamId, team.id)).all();
@@ -861,6 +885,7 @@ async function acceptInvitation(
 
   const input = c.valid(invitationTokenInputSchema);
   const tokenHash = await hashInviteToken(input.token);
+  const organizationId = await requestOrganizationId(db, c);
   const outcome = await db.transaction(async (tx) => {
     const candidate = await tx
       .select()
@@ -868,7 +893,7 @@ async function acceptInvitation(
       .where(eq(invitations.tokenHash, tokenHash))
       .get();
     if (candidate === undefined) return null;
-    await lockTeamInvitations(tx, candidate.teamId);
+    await lockTeamInvitations(tx, { teamId: candidate.teamId, organizationId });
     // The token may have been rotated or consumed while waiting for the lock.
     const row = await tx
       .select()
@@ -883,7 +908,13 @@ async function acceptInvitation(
     const team = await tx
       .select()
       .from(teams)
-      .where(and(eq(teams.id, row.teamId), eq(teams.status, "active")))
+      .where(
+        and(
+          eq(teams.id, row.teamId),
+          eq(teams.status, "active"),
+          eq(teams.organizationId, organizationId),
+        ),
+      )
       .get();
     if (team === undefined) return null;
 
@@ -1048,6 +1079,7 @@ export interface InvitationPreview {
 export async function previewInvitation(
   db: Db,
   token: string,
+  organizationId: string,
   clock: () => number = Date.now,
 ): Promise<InvitationPreview | undefined> {
   const tokenHash = await hashInviteToken(token);
@@ -1060,7 +1092,13 @@ export async function previewInvitation(
   const team = await db
     .select()
     .from(teams)
-    .where(and(eq(teams.id, row.teamId), eq(teams.status, "active")))
+    .where(
+      and(
+        eq(teams.id, row.teamId),
+        eq(teams.status, "active"),
+        eq(teams.organizationId, organizationId),
+      ),
+    )
     .get();
   if (team === undefined) return undefined;
 
@@ -1094,6 +1132,7 @@ export async function invitationAcceptedBy(
   db: Db,
   token: string,
   personId: string,
+  organizationId: string,
 ): Promise<{ teamName: string; grantedRole: TeamRole } | undefined> {
   const tokenHash = await hashInviteToken(token);
   const row = await db.select().from(invitations).where(eq(invitations.tokenHash, tokenHash)).get();
@@ -1105,7 +1144,13 @@ export async function invitationAcceptedBy(
   const team = await db
     .select()
     .from(teams)
-    .where(and(eq(teams.id, row.teamId), eq(teams.status, "active")))
+    .where(
+      and(
+        eq(teams.id, row.teamId),
+        eq(teams.status, "active"),
+        eq(teams.organizationId, organizationId),
+      ),
+    )
     .get();
   if (team === undefined) return undefined;
 
@@ -1142,7 +1187,8 @@ async function invitationPreview(
 ) {
   const input = c.valid(invitationTokenInputSchema);
 
-  const preview = await previewInvitation(db, input.token, options.clock);
+  const organizationId = await requestOrganizationId(db, c);
+  const preview = await previewInvitation(db, input.token, organizationId, options.clock);
   if (preview !== undefined)
     return c.json(invitationPreviewSchema.parse({ state: "preview", ...preview }));
 
@@ -1150,7 +1196,12 @@ async function invitationPreview(
   // resolves to their success state, and by nobody else's.
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity !== undefined) {
-    const accepted = await invitationAcceptedBy(db, input.token, identity.person.id);
+    const accepted = await invitationAcceptedBy(
+      db,
+      input.token,
+      identity.person.id,
+      organizationId,
+    );
     if (accepted !== undefined)
       return c.json(invitationPreviewSchema.parse({ state: "accepted", ...accepted }));
   }

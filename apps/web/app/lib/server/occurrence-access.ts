@@ -54,7 +54,11 @@ export async function activeSeasonForOperation(
   db: Db,
   personId: string,
   permission: DomainPermission,
-  target: { readonly teamId: string; readonly seasonId: string },
+  target: {
+    readonly teamId: string;
+    readonly seasonId: string;
+    readonly organizationId: string;
+  },
 ) {
   return (await authorizedActiveSeason(db, personId, permission, target))?.season;
 }
@@ -64,7 +68,11 @@ export async function authorizedActiveSeason(
   db: Db,
   personId: string,
   permission: DomainPermission,
-  target: { readonly teamId: string; readonly seasonId: string },
+  target: {
+    readonly teamId: string;
+    readonly seasonId: string;
+    readonly organizationId: string;
+  },
 ) {
   const season = await db
     .select()
@@ -79,7 +87,11 @@ export async function authorizedActiveSeason(
     .get();
   if (season === undefined) return;
 
-  const proof = await authorizedTeamOperationProof(db, personId, permission, target);
+  const proof = await authorizedTeamOperationProof(db, personId, permission, {
+    teamId: target.teamId,
+    seasonId: target.seasonId,
+    organizationId: target.organizationId,
+  });
   return proof === undefined ? undefined : { season, proof };
 }
 
@@ -88,7 +100,11 @@ export async function activeSeriesForOperation(
   db: Db,
   personId: string,
   permission: DomainPermission,
-  target: { readonly teamId: string; readonly seriesId: string },
+  target: {
+    readonly teamId: string;
+    readonly seriesId: string;
+    readonly organizationId: string;
+  },
 ) {
   const series = await db
     .select()
@@ -106,6 +122,7 @@ export async function activeSeriesForOperation(
   const authorized = await authorizedActiveSeason(db, personId, permission, {
     teamId: target.teamId,
     seasonId: series.seasonId,
+    organizationId: target.organizationId,
   });
   return authorized === undefined
     ? undefined
@@ -121,7 +138,11 @@ export async function activeOccurrenceForOperation(
   db: Db,
   personId: string,
   permission: DomainPermission,
-  target: { readonly teamId: string; readonly occurrenceId: string },
+  target: {
+    readonly teamId: string;
+    readonly occurrenceId: string;
+    readonly organizationId: string;
+  },
 ) {
   const occurrence = await db
     .select()
@@ -135,6 +156,7 @@ export async function activeOccurrenceForOperation(
   const resolved = await activeSeriesForOperation(db, personId, permission, {
     teamId: target.teamId,
     seriesId: occurrence.seriesId,
+    organizationId: target.organizationId,
   });
   return resolved === undefined ? undefined : { occurrence, ...resolved };
 }

@@ -132,17 +132,27 @@ describe("authorized team reads", () => {
     const { teamId, seasonId } = await createTeamAndSeason(cookie);
     await addChild(cookie, teamId, seasonId);
     expect(
-      await loadRoster(services.db, teamId, seasonId, {
-        personId: "person_stranger",
-        access: "manage",
-      }),
+      await loadRoster(
+        services.db,
+        { teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
+        seasonId,
+        {
+          personId: "person_stranger",
+          access: "manage",
+        },
+      ),
     ).toEqual([]);
     await config.db.exec("UPDATE accounts SET status = 'suspended'");
     expect(
-      await loadRoster(services.db, teamId, seasonId, {
-        personId: "person_dev_adult",
-        access: "manage",
-      }),
+      await loadRoster(
+        services.db,
+        { teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
+        seasonId,
+        {
+          personId: "person_dev_adult",
+          access: "manage",
+        },
+      ),
     ).toEqual([]);
   });
   it("loads the real team roster and team list through the full journey", async () => {

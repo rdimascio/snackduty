@@ -13,9 +13,11 @@ import type { Clock } from "./application-contracts";
 
 // Supplied by a trusted session adapter, never request JSON. Each operation
 // revalidates the exact active account/person pair within its transaction.
+// `organizationId` is the request tenant's organization (`requestOrganizationId`).
 export interface ApplicationActor {
   readonly accountId: string;
   readonly personId: string;
+  readonly organizationId: string;
 }
 export interface CoordinationServices {
   readonly db: Db;

@@ -8,16 +8,23 @@ import { lessonServicesFrom } from "../../../../lessons/lessons";
 import { loadPlayerCardPage } from "../../../../roster/player-card-data";
 import type { PlayerCardPageData } from "../../../../roster/player-card-data";
 import { PlayerCardList } from "../../../../skills/player-card";
+import { requestOrganizationId } from "../../../../tenant/tenant";
 import { NotFoundState } from "../../../not-found";
 
 const load = async (c: Context<"/app/roster/:participantId">): Promise<PlayerCardPageData> => {
   const services = appServices(c);
   if (services === undefined) return { state: "signed-out" };
-  const data = await loadPlayerCardPage(services, lessonServicesFrom(c), c.header("cookie"), {
-    teamId: c.query("team"),
-    seasonId: c.query("season"),
-    participantId: c.param("participantId"),
-  });
+  const data = await loadPlayerCardPage(
+    services,
+    lessonServicesFrom(c),
+    c.header("cookie"),
+    await requestOrganizationId(services.db, c),
+    {
+      teamId: c.query("team"),
+      seasonId: c.query("season"),
+      participantId: c.param("participantId"),
+    },
+  );
   if (data.state === "not-found") c.status(404);
   return data;
 };

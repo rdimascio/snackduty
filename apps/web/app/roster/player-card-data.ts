@@ -49,6 +49,7 @@ export async function loadPlayerCardPage(
   services: AppServices,
   lessons: LessonServices | undefined,
   cookie: string | undefined,
+  organizationId: string,
   target: {
     readonly teamId: string | undefined;
     readonly seasonId: string | undefined;
@@ -59,16 +60,12 @@ export async function loadPlayerCardPage(
   if (identity === undefined) return { state: "signed-out" };
 
   if (lessons === undefined || target.teamId === undefined) return { state: "not-found" };
+  const scope = { teamId: target.teamId, organizationId };
 
-  const card = await readSkillCard(
-    lessons,
-    identity.person.id,
-    target.teamId,
-    target.participantId,
-  );
+  const card = await readSkillCard(lessons, identity.person.id, scope, target.participantId);
   if (!card.ok) return { state: "not-found" };
 
-  const access = await teamAccess(services.db, target.teamId, identity.person.id);
+  const access = await teamAccess(services.db, scope, identity.person.id);
   if (access === undefined) return { state: "not-found" };
   const label = (await childDisplayName(services.db, target.participantId)) ?? "Player";
   const seasonId = await activeSeasonOfTeam(services.db, access.team.id, target.seasonId);

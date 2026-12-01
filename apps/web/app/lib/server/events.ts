@@ -79,8 +79,10 @@ import {
   eventSeries,
 } from "./occurrence-access";
 import { participants } from "./roster";
-import { readableActiveTeam, teamAccess } from "./teams";
+import { readableActiveTeam, requestTeamScope, teamAccess } from "./teams";
+import type { TeamScope } from "./teams";
 import { isUniqueViolation } from "./unique-violation";
+import { requestOrganizationId } from "../../tenant/tenant";
 
 export { eventOccurrences, eventSeries } from "./occurrence-access";
 
@@ -434,6 +436,7 @@ async function createdEventResponse(
   const resolved = await activeSeriesForOperation(db, actor.personId, "team.operations.manage", {
     teamId: receipt.teamId,
     seriesId: receipt.seriesId,
+    organizationId: actor.organizationId,
   });
   if (resolved === undefined || resolved.series.seasonId !== receipt.seasonId) return;
 
@@ -485,11 +488,16 @@ async function authorizeEventCreate(
     ok: false,
     refusal: operationError(404, "team_not_found", "team not found"),
   } as const;
-  const access = await teamAccess(db, target.teamId, actor.personId);
+  const access = await teamAccess(
+    db,
+    { teamId: target.teamId, organizationId: actor.organizationId },
+    actor.personId,
+  );
   if (access === undefined || !access.capabilities.manage) return teamRefusal;
   const season = await authorizedActiveSeason(db, actor.personId, "team.operations.manage", {
     teamId: access.team.id,
     seasonId: target.seasonId,
+    organizationId: actor.organizationId,
   });
   if (season === undefined) return teamRefusal;
   return {
@@ -668,9 +676,13 @@ export function createEventOperations(
       if (actor === undefined) {
         return operationError(401, "authentication_required", "authentication required");
       }
-      const team = await readableActiveTeam(db, target.data.teamId, actor.personId);
+      const scope = { teamId: target.data.teamId, organizationId: actor.organizationId };
+      const team = await readableActiveTeam(db, scope, actor.personId);
       if (team === undefined) return operationError(404, "team_not_found", "team not found");
-      const season = await activeSeasonForOperation(db, actor.personId, "season.read", target.data);
+      const season = await activeSeasonForOperation(db, actor.personId, "season.read", {
+        ...target.data,
+        organizationId: actor.organizationId,
+      });
       if (season === undefined) return operationError(404, "team_not_found", "team not found");
       return {
         ok: true,
@@ -693,7 +705,11 @@ async function createSeries(
 
   const input = c.valid(createEventInputSchema);
   const outcome = await createEventOperations({ db, clock }).createEvent(
-    { accountId: identity.account.id, personId: identity.person.id },
+    {
+      accountId: identity.account.id,
+      personId: identity.person.id,
+      organizationId: await requestOrganizationId(db, c),
+    },
     { teamId: c.param("teamId"), seasonId: c.param("seasonId"), input },
   );
   if (!outcome.ok) {
@@ -915,15 +931,16 @@ type SeriesEditAuthorization =
 async function authorizeSeriesEdit(
   db: Db,
   personId: string,
-  target: { readonly teamId: string; readonly seriesId: string },
+  target: TeamScope & { readonly seriesId: string },
 ): Promise<SeriesEditAuthorization> {
-  const access = await teamAccess(db, target.teamId, personId);
+  const access = await teamAccess(db, target, personId);
   if (access === undefined || !access.capabilities.manage) {
     return { ok: false, status: 404, body: teamNotFound };
   }
   const resolved = await activeSeriesForOperation(db, personId, "team.operations.manage", {
     teamId: access.team.id,
     seriesId: target.seriesId,
+    organizationId: target.organizationId,
   });
   if (resolved === undefined) return { ok: false, status: 404, body: eventNotFound };
   return { ok: true, series: resolved.series, proofs: [access.proof, resolved.proof] };
@@ -981,7 +998,10 @@ async function updateSeries(
   const materialized = materializableDates(input.schedule);
   if (!materialized.ok) return c.json(materialized.rejection, 422);
 
-  const target = { teamId: c.param("teamId"), seriesId: c.param("seriesId") };
+  const target = {
+    ...(await requestTeamScope(db, c, c.param("teamId"))),
+    seriesId: c.param("seriesId"),
+  };
   let personId = identity.person.id;
   for (let attempt = 0; attempt < GUARDED_WRITE_ATTEMPTS; attempt += 1) {
     if (attempt > 0) {
@@ -1018,7 +1038,10 @@ async function cancelOccurrence(
   // cancellation undone by the next edit; the marker is not theirs to write.
   if (input.reason === RESCHEDULE_CANCEL_REASON) return c.json(reservedCancelReason, 422);
 
-  const target = { teamId: c.param("teamId"), occurrenceId: c.param("occurrenceId") };
+  const target = {
+    ...(await requestTeamScope(db, c, c.param("teamId"))),
+    occurrenceId: c.param("occurrenceId"),
+  };
   const authorized = await authorizeOccurrenceCancel(db, identity.person.id, target);
   if (!authorized.ok) return c.json(authorized.body, authorized.status);
   const row = authorized.occurrence;
@@ -1095,15 +1118,16 @@ type OccurrenceCancelAuthorization =
 async function authorizeOccurrenceCancel(
   db: Db,
   personId: string,
-  target: { readonly teamId: string; readonly occurrenceId: string },
+  target: TeamScope & { readonly occurrenceId: string },
 ): Promise<OccurrenceCancelAuthorization> {
-  const access = await teamAccess(db, target.teamId, personId);
+  const access = await teamAccess(db, target, personId);
   if (access === undefined || !access.capabilities.manage) {
     return { ok: false, status: 404, body: teamNotFound };
   }
   const resolved = await activeOccurrenceForOperation(db, personId, "team.operations.manage", {
     teamId: access.team.id,
     occurrenceId: target.occurrenceId,
+    organizationId: target.organizationId,
   });
   if (resolved === undefined) return { ok: false, status: 404, body: eventNotFound };
   return {
@@ -1164,7 +1188,8 @@ function addAttendance(counts: AttendanceCounts, status: string): void {
  * per-occurrence attendance COUNTS. Each distinct season is resolved through
  * the canonical policy. A caller's team selection is never authority.
  */
-export async function loadTeamEvents(db: Db, teamId: string, personId: string) {
+export async function loadTeamEvents(db: Db, scope: TeamScope, personId: string) {
+  const { teamId, organizationId } = scope;
   const candidateSeriesRows = await db
     .select()
     .from(eventSeries)
@@ -1179,6 +1204,7 @@ export async function loadTeamEvents(db: Db, teamId: string, personId: string) {
         (await activeSeasonForOperation(db, personId, "season.read", {
           teamId,
           seasonId: row.seasonId,
+          organizationId,
         })) !== undefined;
       readableSeason.set(row.seasonId, allowed);
     }
@@ -1279,10 +1305,11 @@ async function listTeamEvents(c: Context<"/api/teams/:teamId/events">, db: Db, s
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
 
-  const team = await readableActiveTeam(db, c.param("teamId"), identity.person.id);
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
+  const team = await readableActiveTeam(db, scope, identity.person.id);
   if (team === undefined) return c.json(teamNotFound, 404);
 
-  return c.json({ events: await loadTeamEvents(db, team.id, identity.person.id) });
+  return c.json({ events: await loadTeamEvents(db, scope, identity.person.id) });
 }
 
 async function listSelectedSeasonEvents(
@@ -1295,7 +1322,11 @@ async function listSelectedSeasonEvents(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const outcome = await createEventOperations({ db, clock }).listSeasonEvents(
-    { accountId: identity.account.id, personId: identity.person.id },
+    {
+      accountId: identity.account.id,
+      personId: identity.person.id,
+      organizationId: await requestOrganizationId(db, c),
+    },
     { teamId: c.param("teamId"), seasonId: c.param("seasonId") },
   );
   if (!outcome.ok) return c.json({ error: outcome.body.error }, outcome.status);

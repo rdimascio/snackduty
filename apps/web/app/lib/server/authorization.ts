@@ -15,6 +15,7 @@ import {
 import type { DomainPermission, PolicyContext } from "@snackday/domain";
 import { errorChain } from "./error-chain";
 import { accounts, people } from "./identity";
+import { organizations } from "./organizations";
 import { adultMemberships, seasons, teams } from "./teams";
 import { guardianRelationships, memberships, participants } from "./roster";
 
@@ -22,6 +23,8 @@ export interface AuthorizationTarget {
   readonly teamId: string;
   readonly seasonId?: string;
   readonly participantId?: string;
+  /** The request tenant's organization (`requestOrganizationId`), never a body or team-row value. */
+  readonly organizationId: string;
 }
 
 export interface SqlGuard {
@@ -175,8 +178,18 @@ export async function authorizationContext(db: Db, personId: string, target: Aut
     .where(and(eq(people.id, personId), eq(people.status, "active")))
     .get();
   if (account === undefined || person === undefined) return undefined;
-  const team = await db.select().from(teams).where(eq(teams.id, target.teamId)).get();
+  const team = await db
+    .select()
+    .from(teams)
+    .where(and(eq(teams.id, target.teamId), eq(teams.organizationId, target.organizationId)))
+    .get();
   if (team === undefined) return undefined;
+  const organization = await db
+    .select()
+    .from(organizations)
+    .where(eq(organizations.id, target.organizationId))
+    .get();
+  if (organization === undefined) return undefined;
   const season =
     target.seasonId === undefined
       ? undefined
@@ -241,7 +254,9 @@ export async function authorizationContext(db: Db, personId: string, target: Aut
       id: team.id,
       status: team.status,
       created_by_person_id: team.createdByPersonId,
+      organization_id: team.organizationId,
     }),
+    rowUnchanged("organizations", { id: organization.id, status: organization.status }),
     ...(season === undefined
       ? []
       : [
@@ -287,8 +302,10 @@ export async function authorizationContext(db: Db, personId: string, target: Aut
       ...(target.participantId === undefined
         ? {}
         : { participantId: participantIdSchema.parse(target.participantId) }),
+      organizationId: target.organizationId,
     },
     team,
+    organization: { id: organization.id, status: organization.status },
     ...(season === undefined ? {} : { season }),
     teamMemberships: adultRows,
     memberships: rosterRows.map((row) =>

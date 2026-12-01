@@ -9,7 +9,8 @@ import { z } from "zod";
 import { authenticatedAdult, people } from "./identity";
 import { childIdentityKey, sameDisplayName, storedChildIdentityKey } from "./people-identity";
 import { guardianNameKey, withRosterNameKeyBackstop } from "./roster-name-keys";
-import { manageableActiveTeam, seasons, teams } from "./teams";
+import { manageableActiveTeam, requestTeamScope, seasons, teams } from "./teams";
+import { requestOrganizationId } from "../../tenant/tenant";
 
 export const participants = defineTable("participants", {
   id: text("id").primaryKey(),
@@ -359,10 +360,11 @@ async function addParticipant(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const input = c.valid(addParticipantInputSchema);
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
   const outcome = await withRosterNameKeyBackstop(
     () =>
       db.transaction(async (tx) => {
-        const team = await manageableActiveTeam(tx, c.param("teamId"), identity.person.id);
+        const team = await manageableActiveTeam(tx, scope, identity.person.id);
         if (team === undefined) return null;
 
         const season = await tx
@@ -459,6 +461,7 @@ async function attachGuardian(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const input = c.valid(attachGuardianInputSchema);
+  const organizationId = await requestOrganizationId(db, c);
   const outcome = await withRosterNameKeyBackstop(
     () =>
       db.transaction(async (tx) => {
@@ -484,7 +487,11 @@ async function attachGuardian(
           .get();
         if (membership === undefined) return null;
 
-        const team = await manageableActiveTeam(tx, membership.teamId, identity.person.id);
+        const team = await manageableActiveTeam(
+          tx,
+          { teamId: membership.teamId, organizationId },
+          identity.person.id,
+        );
         if (team === undefined) return null;
 
         if (await hasDuplicateActiveGuardian(tx, participant.id, input))

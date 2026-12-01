@@ -4,6 +4,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { DEV_PERSON_ID } from "../app/lib/server/identity";
 import { ensureDevelopmentPersona } from "../app/lib/server/identity";
 import { invitationAcceptedBy, previewInvitation } from "../app/lib/server/invitations";
+import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { storedGuardianNameKey } from "../app/lib/server/people-identity";
 
 process.env.LESTO_DB = ":memory:";
@@ -494,7 +495,7 @@ describe("invitation lifecycle", () => {
       )
       .run([created.id]);
 
-    expect(await previewInvitation(db, oldToken)).toBeUndefined();
+    expect(await previewInvitation(db, oldToken, SNACKDAY_ORGANIZATION_ID)).toBeUndefined();
     expect((await accept(secondCookie, oldToken)).status).toBe(404);
 
     const rebound = await app.handle(
@@ -867,7 +868,9 @@ describe("invitation lifecycle", () => {
     // Both landing pages agree — including the OLDER adult invitation's, which
     // reports the role in force rather than the role it originally offered.
     for (const token of [tokenOf(asOwner), tokenOf(asAdult)]) {
-      expect(await invitationAcceptedBy(db, token, SECOND_PERSON_ID)).toEqual({
+      expect(
+        await invitationAcceptedBy(db, token, SECOND_PERSON_ID, SNACKDAY_ORGANIZATION_ID),
+      ).toEqual({
         teamName: TEAM_NAME,
         grantedRole: "owner",
       });
@@ -905,7 +908,9 @@ describe("invitation lifecycle", () => {
     expect(await config.db.prepare("SELECT role, status FROM adult_memberships").all()).toEqual([
       { role: "owner", status: "active" },
     ]);
-    expect(await invitationAcceptedBy(db, tokenOf(asAdult), SECOND_PERSON_ID)).toEqual({
+    expect(
+      await invitationAcceptedBy(db, tokenOf(asAdult), SECOND_PERSON_ID, SNACKDAY_ORGANIZATION_ID),
+    ).toEqual({
       teamName: TEAM_NAME,
       grantedRole: "owner",
     });

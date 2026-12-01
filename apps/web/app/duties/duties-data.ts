@@ -7,7 +7,8 @@ import { createDutyOperations } from "../lib/server/duties";
 import { createEventOperations } from "../lib/server/events";
 import { accounts, authenticatedAdult, people } from "../lib/server/identity";
 import { listAccessibleTeams } from "../lib/server/team-reads";
-import { adultMemberships, manageableActiveTeam, teamAccess, teams } from "../lib/server/teams";
+import { adultMemberships, manageableActiveTeam, teamAccess } from "../lib/server/teams";
+import type { TeamScope } from "../lib/server/teams";
 import { sortSlotsSnacksFirst } from "./duties-model";
 import type { DutiesBoardProps, DutyAdultOption, DutyOccurrenceView } from "./duties-model";
 
@@ -53,13 +54,12 @@ export function formatOccurrenceWhen(startsAt: string, timeZone: string): string
 
 export async function assignableTeamAdults(
   db: Db,
-  teamId: string,
+  scope: TeamScope,
   viewerPersonId: string,
 ): Promise<DutyAdultOption[]> {
-  const team = await manageableActiveTeam(db, teamId, viewerPersonId);
+  const team = await manageableActiveTeam(db, scope, viewerPersonId);
   if (team === undefined) return [];
 
-  const creator = await db.select().from(teams).where(eq(teams.id, team.id)).get();
   const membershipRows = await db
     .select()
     .from(adultMemberships)
@@ -67,7 +67,7 @@ export async function assignableTeamAdults(
     .all();
   const candidateIds = [
     ...new Set([
-      ...(creator === undefined ? [] : [creator.createdByPersonId]),
+      team.createdByPersonId,
       ...membershipRows.map((membership) => membership.personId),
     ]),
   ];
@@ -88,7 +88,7 @@ export async function assignableTeamAdults(
   const adults: DutyAdultOption[] = [];
   for (const person of personRows) {
     if (!withAccount.has(person.id)) continue;
-    if ((await teamAccess(db, team.id, person.id)) === undefined) continue;
+    if ((await teamAccess(db, scope, person.id)) === undefined) continue;
     adults.push({ personId: person.id, displayName: person.displayName });
   }
   adults.sort(
@@ -102,14 +102,19 @@ export async function assignableTeamAdults(
 export async function loadDutiesPage(
   services: AppServices | undefined,
   cookie: string | undefined,
+  organizationId: string,
   selection: DutiesSelection,
 ): Promise<DutiesPageData> {
   if (services === undefined) return { state: "signed-out" };
   const identity = await authenticatedAdult(services.db, services.sessions, cookie);
   if (identity === undefined) return { state: "signed-out" };
-  const actor: ApplicationActor = { accountId: identity.account.id, personId: identity.person.id };
+  const actor: ApplicationActor = {
+    accountId: identity.account.id,
+    personId: identity.person.id,
+    organizationId,
+  };
 
-  const accessible = await listAccessibleTeams(services.db, actor.personId);
+  const accessible = await listAccessibleTeams(services.db, actor.personId, actor.organizationId);
   const entry =
     selection.teamId === undefined
       ? accessible[0]
@@ -209,7 +214,11 @@ export async function loadDutiesPage(
       viewerPersonId: actor.personId,
       canManage,
       adults: canManage
-        ? await assignableTeamAdults(services.db, entry.team.id, actor.personId)
+        ? await assignableTeamAdults(
+            services.db,
+            { teamId: entry.team.id, organizationId: actor.organizationId },
+            actor.personId,
+          )
         : [],
       occurrences,
     },
