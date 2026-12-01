@@ -49,10 +49,14 @@ function errorCode(pending: Promise<unknown>): Promise<unknown> {
   );
 }
 
-async function boot(runtimeClock: () => number = clock) {
+async function boot(
+  runtimeClock: () => number = clock,
+  extraEnvironment: Readonly<Record<string, string>> = {},
+) {
   if (!databaseUrl) throw new Error("Run bash scripts/runtime/postgres-integration.sh");
   const runtime = await openRuntimeApplication(
     runtimeConfiguration({
+      ...extraEnvironment,
       SNACKDAY_RUNTIME_MODE: "staging",
       SNACKDAY_DATABASE_DIALECT: "postgres",
       DATABASE_URL: databaseUrl,
@@ -610,8 +614,9 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
   }, 30_000);
 
   it("keeps one active calendar feed when two pools mint at once, and grants a co-coach in one batch", async () => {
-    const runtime = await boot();
-    const peer = await boot();
+    const feedRoutes = { SNACKDAY_UPSTREAM_CREDENTIAL_PATH_LOGGING_SAFE: "true" };
+    const runtime = await boot(clock, feedRoutes);
+    const peer = await boot(clock, feedRoutes);
     const owner = await adult(runtime, "feed_owner");
     await adult(runtime, "feed_member");
     const created = await runtime.app.handle("POST", "/api/teams", {
