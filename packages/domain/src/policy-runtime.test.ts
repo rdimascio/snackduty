@@ -21,11 +21,19 @@ const actor = { accountId: account.id, personId: account.personId };
 const teamId = teamIdSchema.parse("team_family");
 const seasonId = seasonIdSchema.parse("season_family");
 const participantId = participantIdSchema.parse("participant_child");
+const organizationId = "org_family";
+const organization = { id: organizationId, status: "active" };
 function context(role: string): PolicyContext {
   return {
     account,
-    target: { teamId, seasonId, participantId },
-    team: { id: teamId, status: "active", createdByPersonId: "person_other_owner" },
+    target: { teamId, seasonId, participantId, organizationId },
+    team: {
+      id: teamId,
+      status: "active",
+      createdByPersonId: "person_other_owner",
+      organizationId,
+    },
+    organization,
     season: { id: seasonId, teamId, status: "active" },
     teamMemberships: [{ teamId, personId: actor.personId, role, status: "active" }],
     memberships: [
@@ -80,6 +88,46 @@ describe("independent team authorization policy", () => {
         evaluatePolicy(actor, "participant.read", { ...evidence, teamMemberships }).allowed,
       ).toBe(false);
     }
+  });
+  it("denies a team outside the request organization as invalid scope", () => {
+    const evidence = context("owner");
+    const outOfScope = { allowed: false, reason: "invalid_scope" };
+    expect(evaluatePolicy(actor, "team.read", evidence).allowed).toBe(true);
+    expect(
+      evaluatePolicy(actor, "team.read", {
+        ...evidence,
+        team: {
+          id: teamId,
+          status: "active",
+          createdByPersonId: "person_other_owner",
+          organizationId: "org_other",
+        },
+      }),
+    ).toEqual(outOfScope);
+    expect(
+      evaluatePolicy(actor, "team.read", {
+        ...evidence,
+        target: { teamId, organizationId: "org_other" },
+        organization: { id: "org_other", status: "active" },
+      }),
+    ).toEqual(outOfScope);
+    expect(
+      evaluatePolicy(actor, "team.read", {
+        ...evidence,
+        organization: { id: organizationId, status: "archived" },
+      }),
+    ).toEqual(outOfScope);
+    expect(
+      evaluatePolicy(actor, "team.read", {
+        ...evidence,
+        organization: { id: "org_other", status: "active" },
+      }),
+    ).toEqual(outOfScope);
+    const { organization: _organization, ...withoutOrganization } = evidence;
+    expect(evaluatePolicy(actor, "team.read", withoutOrganization)).toEqual(outOfScope);
+    expect(
+      evaluatePolicy(actor, "team.read", { ...evidence, target: { teamId, seasonId } }),
+    ).toEqual(outOfScope);
   });
   it("denies cross-team, cross-season and unrelated-child evidence", () => {
     const evidence = context("coach");

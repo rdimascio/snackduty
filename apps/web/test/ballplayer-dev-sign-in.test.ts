@@ -14,6 +14,10 @@ import { staticLessonCatalog } from "../app/lessons/catalog";
 import { createApplication } from "../app/lib/server/composition";
 import { identityServices } from "../app/lib/server/identity";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
+import {
+  BALLPLAYER_ORGANIZATION_ID,
+  SNACKDAY_ORGANIZATION_ID,
+} from "../app/lib/server/organizations";
 import { routeBrands, secureBrands } from "../app/server/brand-routing";
 import { registerRuntimePages } from "../runtime/web-surface";
 
@@ -41,6 +45,11 @@ const branded = routeBrands(signedIn, { ballplayerHome, coachHome });
 await registerRuntimePages(branded);
 const app: App = await createApp({ ...config, app: secureBrands(branded) });
 await applySeed(opened.db);
+await moveSeedTeamsTo(BALLPLAYER_ORGANIZATION_ID);
+
+async function moveSeedTeamsTo(organizationId: string): Promise<void> {
+  await opened.db.prepare("UPDATE teams SET organization_id = ?").run([organizationId]);
+}
 
 afterAll(() => opened.close());
 
@@ -108,4 +117,22 @@ describe("the Ballplayer dev sign-in against the SQL seed", () => {
       expect(html).not.toContain("No player cards yet");
     });
   }
+
+  it("shows no card on the Ballplayer host while the seeded teams stay in Snackday", async () => {
+    await moveSeedTeamsTo(SNACKDAY_ORGANIZATION_ID);
+    try {
+      expect(await signInAs("parent")).toEqual({ state: "working" });
+      const response = await app.handle("GET", "/app", {
+        headers: { host: BALLPLAYER_HOST, cookie: jar },
+      });
+      const html = await textOf(response);
+
+      expect(response.status).toBe(200);
+      expect(html).toContain("No player cards yet");
+      expect(cardLabels(html)).toEqual([]);
+      expect(html).not.toContain(SEED_CHILDREN.avery.displayName);
+    } finally {
+      await moveSeedTeamsTo(BALLPLAYER_ORGANIZATION_ID);
+    }
+  });
 });

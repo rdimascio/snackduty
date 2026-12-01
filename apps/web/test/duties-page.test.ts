@@ -9,6 +9,7 @@ import { assignableTeamAdults, loadDutiesPage } from "../app/duties/duties-data"
 import { performDutyAction, sortSlotsSnacksFirst } from "../app/duties/duties-model";
 import type { DutiesBoardProps, DutiesRequest, DutiesTransport } from "../app/duties/duties-model";
 import { DEV_PERSONAS } from "../app/lib/server/identity";
+import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { registerRuntimePages } from "../runtime/web-surface";
 
 process.env.LESTO_DB = ":memory:";
@@ -205,7 +206,7 @@ async function dutiesPage(cookie: string | undefined, query: Record<string, stri
 }
 
 async function boardFor(cookie: string): Promise<DutiesBoardProps> {
-  const loaded = await loadDutiesPage(services, cookie, {});
+  const loaded = await loadDutiesPage(services, cookie, SNACKDAY_ORGANIZATION_ID, {});
   if (loaded.state !== "board") throw new Error(`Expected a duties board, got ${loaded.state}.`);
   return loaded.board;
 }
@@ -377,6 +378,7 @@ describe("/app/duties page through the real app", () => {
     const board = await loadDutiesPage(
       { ...services, clock: () => Date.now() + 4 * 86_400_000 },
       fixture.ownerCookie,
+      SNACKDAY_ORGANIZATION_ID,
       {},
     );
     if (board.state !== "board") throw new Error("Expected a board.");
@@ -391,11 +393,17 @@ describe("/app/duties page through the real app", () => {
 
     const owner = await assignableTeamAdults(
       services.db,
-      fixture.teamId,
+      { teamId: fixture.teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
       DEV_PERSONAS.default.personId,
     );
     expect(owner.map((adult) => adult.displayName)).toEqual([OWNER_NAME, PARENT_NAME]);
-    expect(await assignableTeamAdults(services.db, fixture.teamId, PARENT_ID)).toEqual([]);
+    expect(
+      await assignableTeamAdults(
+        services.db,
+        { teamId: fixture.teamId, organizationId: SNACKDAY_ORGANIZATION_ID },
+        PARENT_ID,
+      ),
+    ).toEqual([]);
   });
 });
 

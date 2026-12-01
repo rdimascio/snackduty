@@ -46,7 +46,7 @@ import { eventOccurrences, eventSeries } from "./events";
 import { authenticatedAdult, people } from "./identity";
 import { icsCalendarText } from "./ics";
 import type { IcsEvent } from "./ics";
-import { readableActiveTeam, teamAccess, teams } from "./teams";
+import { readableActiveTeam, requestTeamScope, teamAccess, teams } from "./teams";
 
 export const calendarFeedTokens = defineTable("calendar_feed_tokens", {
   id: text("id").primaryKey(),
@@ -131,8 +131,9 @@ async function mintCalendarFeed(
 
   const token = generateBearerToken();
   const tokenHash = await hashBearerToken(token);
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
   const outcome = await db.transaction(async (tx) => {
-    const team = await readableActiveTeam(tx, c.param("teamId"), identity.person.id);
+    const team = await readableActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return null;
 
     const now = new Date(clock()).toISOString();
@@ -176,8 +177,9 @@ async function revokeCalendarFeed(
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
 
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
   const outcome = await db.transaction(async (tx) => {
-    const team = await readableActiveTeam(tx, c.param("teamId"), identity.person.id);
+    const team = await readableActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return null;
 
     const existing = await activeFeedRow(tx, team.id, identity.person.id);
@@ -283,7 +285,7 @@ async function serveCalendarFeed(c: Context<"/calendar/feed/:token">, db: Db) {
 
   // The feed dies with the adult's access: a revoked membership (or archived
   // team) turns the URL into the same hiding 404 an unknown token gets.
-  const access = await teamAccess(db, row.teamId, row.personId);
+  const access = await teamAccess(db, await requestTeamScope(db, c, row.teamId), row.personId);
   if (access === undefined) return c.json(feedNotFound, 404);
 
   return icsResponse(await teamCalendarText(db, access.team.id, access.team.name));
@@ -298,7 +300,11 @@ async function exportOccurrence(
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
 
-  const team = await readableActiveTeam(db, c.param("teamId"), identity.person.id);
+  const team = await readableActiveTeam(
+    db,
+    await requestTeamScope(db, c, c.param("teamId")),
+    identity.person.id,
+  );
   if (team === undefined) return c.json(teamNotFound, 404);
 
   const occurrence = await db

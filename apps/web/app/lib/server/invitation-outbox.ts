@@ -10,7 +10,7 @@ import { hashBearerToken } from "./bearer-tokens";
 import type { InviteDeliverer, InviteDelivery } from "./invite-delivery";
 import { invitations } from "./invitations";
 import { accounts, people } from "./identity";
-import { ownedActiveTeam } from "./teams";
+import { ownedActiveTeam, storedTeamScope } from "./teams";
 
 const JOB_NAME = "invitation.delivery";
 const QUEUE_NAME = "invitation-delivery";
@@ -291,7 +291,11 @@ export function createInvitationOutboxOperations(
       return;
     }
 
-    const team = await ownedActiveTeam(db, invitation.teamId, invitation.createdByPersonId);
+    const scope = await storedTeamScope(db, invitation.teamId);
+    const team =
+      scope === undefined
+        ? undefined
+        : await ownedActiveTeam(db, scope, invitation.createdByPersonId);
     if (team === undefined) {
       await cancel(db, outbox.id, nowIso);
       return;

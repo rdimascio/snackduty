@@ -12,7 +12,7 @@ import {
   readableActiveTeam,
   teamAccess,
 } from "../lib/server/teams";
-import type { TeamRole } from "../lib/server/teams";
+import type { TeamRole, TeamScope } from "../lib/server/teams";
 
 export interface TeamMember {
   readonly personId: string;
@@ -38,10 +38,10 @@ const roleOrder: Readonly<Record<TeamRole, number>> = { owner: 0, coach: 1, adul
 
 export async function loadTeamMembers(
   db: Db,
-  teamId: string,
+  scope: TeamScope,
   viewerPersonId: string,
 ): Promise<TeamMember[] | undefined> {
-  const access = await teamAccess(db, teamId, viewerPersonId);
+  const access = await teamAccess(db, scope, viewerPersonId);
   if (access === undefined) return undefined;
 
   const membershipRows = await db
@@ -90,11 +90,11 @@ export async function loadTeamMembers(
 
 export async function loadTeamInvitations(
   db: Db,
-  teamId: string,
+  scope: TeamScope,
   viewerPersonId: string,
   clock: Clock,
 ): Promise<TeamInvitation[] | undefined> {
-  const team = await ownedActiveTeam(db, teamId, viewerPersonId);
+  const team = await ownedActiveTeam(db, scope, viewerPersonId);
   if (team === undefined) return undefined;
 
   const rows = await db.select().from(invitations).where(eq(invitations.teamId, team.id)).all();
@@ -115,10 +115,10 @@ export async function loadTeamInvitations(
 
 export async function loadCalendarFeedStatus(
   db: Db,
-  teamId: string,
+  scope: TeamScope,
   viewerPersonId: string,
 ): Promise<CalendarFeedStatus | undefined> {
-  const team = await readableActiveTeam(db, teamId, viewerPersonId);
+  const team = await readableActiveTeam(db, scope, viewerPersonId);
   if (team === undefined) return undefined;
 
   const row = await db

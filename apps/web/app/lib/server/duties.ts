@@ -44,7 +44,9 @@ import type {
 } from "./coordination-contracts";
 import { accounts, authenticatedAdult, people } from "./identity";
 import { activeOccurrenceForOperation, eventOccurrences } from "./occurrence-access";
-import { readableActiveTeam, teamAccess, teams } from "./teams";
+import { readableActiveTeam, requestTeamScope, teamAccess, teams } from "./teams";
+import type { TeamScope } from "./teams";
+import { requestOrganizationId } from "../../tenant/tenant";
 
 export const dutySlots = defineTable("duty_slots", {
   id: text("id").primaryKey(),
@@ -226,7 +228,7 @@ function occurrenceById(db: Db, occurrenceId: string) {
   return db.select().from(eventOccurrences).where(eq(eventOccurrences.id, occurrenceId)).get();
 }
 
-async function activeTeamAdult(tx: Db, teamId: string, personId: string) {
+async function activeTeamAdult(tx: Db, scope: TeamScope, personId: string) {
   const person = await tx
     .select()
     .from(people)
@@ -241,7 +243,7 @@ async function activeTeamAdult(tx: Db, teamId: string, personId: string) {
     .get();
   if (account === undefined) return undefined;
 
-  const access = await teamAccess(tx, teamId, personId);
+  const access = await teamAccess(tx, scope, personId);
 
   return access === undefined ? undefined : { person, proof: access.proof };
 }
@@ -374,11 +376,17 @@ export function createDutyOperations(
       if (actor === undefined) {
         return operationError(401, "authentication_required", "authentication required");
       }
-      const team = await readableActiveTeam(db, target.data.teamId, actor.personId);
+      const { organizationId } = actor;
+      const team = await readableActiveTeam(
+        db,
+        { teamId: target.data.teamId, organizationId },
+        actor.personId,
+      );
       if (team === undefined) return operationError(404, "team_not_found", "team not found");
       const resolved = await activeOccurrenceForOperation(db, actor.personId, "season.read", {
         teamId: team.id,
         occurrenceId: target.data.occurrenceId,
+        organizationId,
       });
       if (resolved === undefined) return operationError(404, "event_not_found", "event not found");
       return {
@@ -399,11 +407,16 @@ export function createDutyOperations(
         if (actor === undefined) {
           return operationError(401, "authentication_required", "authentication required");
         }
-        const access = await teamAccess(db, target.data.teamId, actor.personId);
+        const access = await teamAccess(
+          db,
+          { teamId: target.data.teamId, organizationId: actor.organizationId },
+          actor.personId,
+        );
         if (access === undefined) return operationError(404, "team_not_found", "team not found");
         const resolved = await activeOccurrenceForOperation(db, actor.personId, "season.read", {
           teamId: access.team.id,
           occurrenceId: target.data.occurrenceId,
+          organizationId: actor.organizationId,
         });
         if (resolved === undefined) {
           return operationError(404, "event_not_found", "event not found");
@@ -489,16 +502,17 @@ type SlotWriteAuthorization =
 async function authorizeSlotWrite(
   db: Db,
   personId: string,
-  target: { readonly teamId: string; readonly occurrenceId: string },
+  target: TeamScope & { readonly occurrenceId: string },
   level: SlotWriteAccess,
 ): Promise<SlotWriteAuthorization> {
-  const access = await teamAccess(db, target.teamId, personId);
+  const access = await teamAccess(db, target, personId);
   if (access === undefined || (level === "manage" && !access.capabilities.manage)) {
     return { ok: false, status: 404, body: teamNotFound };
   }
   const resolved = await activeOccurrenceForOperation(db, personId, SLOT_WRITE_PERMISSION[level], {
     teamId: access.team.id,
     occurrenceId: target.occurrenceId,
+    organizationId: target.organizationId,
   });
   if (resolved === undefined) return { ok: false, status: 404, body: eventNotFound };
   return {
@@ -514,7 +528,7 @@ async function reauthorizeSlotWrite(
   db: Db,
   sessions: Sessions,
   cookie: string | undefined,
-  target: { readonly teamId: string; readonly occurrenceId: string },
+  target: TeamScope & { readonly occurrenceId: string },
   level: SlotWriteAccess,
 ): Promise<SlotWriteAuthorization> {
   const identity = await authenticatedAdult(db, sessions, cookie);
@@ -532,7 +546,10 @@ async function createDutySlot(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const input = c.valid(createDutySlotInputSchema);
-  const target = { teamId: c.param("teamId"), occurrenceId: c.param("occurrenceId") };
+  const target = {
+    ...(await requestTeamScope(db, c, c.param("teamId"))),
+    occurrenceId: c.param("occurrenceId"),
+  };
   const authorized = await authorizeSlotWrite(db, identity.person.id, target, "manage");
   if (!authorized.ok) return c.json(authorized.body, authorized.status);
   const { team, occurrence } = authorized;
@@ -583,7 +600,11 @@ async function listDutySlots(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const outcome = await createDutyOperations({ db, clock }).listDutySlots(
-    { accountId: identity.account.id, personId: identity.person.id },
+    {
+      accountId: identity.account.id,
+      personId: identity.person.id,
+      organizationId: await requestOrganizationId(db, c),
+    },
     { teamId: c.param("teamId"), occurrenceId: c.param("occurrenceId") },
   );
   if (!outcome.ok) return c.json({ error: outcome.body.error }, outcome.status);
@@ -600,7 +621,11 @@ async function claimDutySlot(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const outcome = await createDutyOperations({ db, clock }).claimDutySlot(
-    { accountId: identity.account.id, personId: identity.person.id },
+    {
+      accountId: identity.account.id,
+      personId: identity.person.id,
+      organizationId: await requestOrganizationId(db, c),
+    },
     {
       teamId: c.param("teamId"),
       occurrenceId: c.param("occurrenceId"),
@@ -630,7 +655,10 @@ async function releaseDutySlot(
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
 
-  const target = { teamId: c.param("teamId"), occurrenceId: c.param("occurrenceId") };
+  const target = {
+    ...(await requestTeamScope(db, c, c.param("teamId"))),
+    occurrenceId: c.param("occurrenceId"),
+  };
   const authorized = await authorizeSlotWrite(db, identity.person.id, target, "read");
   if (!authorized.ok) return c.json(authorized.body, authorized.status);
   const { team, occurrence } = authorized;
@@ -683,7 +711,10 @@ async function assignDutySlot(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const input = c.valid(assignDutySlotInputSchema);
-  const target = { teamId: c.param("teamId"), occurrenceId: c.param("occurrenceId") };
+  const target = {
+    ...(await requestTeamScope(db, c, c.param("teamId"))),
+    occurrenceId: c.param("occurrenceId"),
+  };
   const authorized = await authorizeSlotWrite(db, identity.person.id, target, "manage");
   if (!authorized.ok) return c.json(authorized.body, authorized.status);
   const { team, occurrence } = authorized;
@@ -697,7 +728,11 @@ async function assignDutySlot(
   if (!occurrenceAcceptsNewAssignment(occurrence, now)) return c.json(occurrenceUnavailable, 409);
   const assigneeProofs = async (): Promise<readonly EvidenceProof[] | undefined> => {
     if (input.assigneePersonId === null) return [];
-    const assignee = await activeTeamAdult(db, team.id, input.assigneePersonId);
+    const assignee = await activeTeamAdult(
+      db,
+      { teamId: team.id, organizationId: target.organizationId },
+      input.assigneePersonId,
+    );
     return assignee === undefined ? undefined : [assignee.proof];
   };
   const firstAssigneeProofs = await assigneeProofs();

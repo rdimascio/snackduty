@@ -23,7 +23,7 @@ import {
   expectNoSkeleton,
   main,
 } from "./support/pages";
-import { useScenario } from "./support/scenario";
+import { SEED_TEAMS_IN_BALLPLAYER_SQL, useScenario } from "./support/scenario";
 import type { Brand } from "./support/scenario";
 import { asRole } from "./support/session";
 import type { Role, RoleSession } from "./support/session";
@@ -221,6 +221,10 @@ describe("csp: signed-in pages for every role", () => {
       }
     });
   });
+});
+
+describe("csp: the Ballplayer cards", () => {
+  const scenario = useScenario({ extraSql: SEED_TEAMS_IN_BALLPLAYER_SQL });
 
   for (const role of ["parent", "head-coach", "co-coach"] as const) {
     test(`${role}: the Ballplayer /app cards carry the Ballplayer policy and raise no violation`, async () => {

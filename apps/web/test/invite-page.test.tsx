@@ -7,6 +7,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
 import { DEV_PERSON_ID, ensureDevelopmentPersona } from "../app/lib/server/identity";
 import { invitationAcceptedBy, previewInvitation } from "../app/lib/server/invitations";
+import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import invitePage from "../app/routes/invite/page";
 
 process.env.LESTO_DB = ":memory:";
@@ -223,7 +224,7 @@ describe("previewInvitation", () => {
   it("returns exactly the delivery-payload fields for a pending invitation", async () => {
     const { token } = await seedInvitation();
 
-    const preview = await previewInvitation(db, token);
+    const preview = await previewInvitation(db, token, SNACKDAY_ORGANIZATION_ID);
     expect(preview).toEqual({
       teamName: TEAM_NAME,
       inviterDisplayName: "Development Adult",
@@ -241,7 +242,9 @@ describe("previewInvitation", () => {
 
   it("returns undefined for an unknown token", async () => {
     await seedInvitation();
-    expect(await previewInvitation(db, "not-a-real-token")).toBeUndefined();
+    expect(
+      await previewInvitation(db, "not-a-real-token", SNACKDAY_ORGANIZATION_ID),
+    ).toBeUndefined();
   });
 
   it("returns undefined once the invitation is revoked", async () => {
@@ -253,38 +256,46 @@ describe("previewInvitation", () => {
     );
     expect(revoked.status).toBe(200);
 
-    expect(await previewInvitation(db, token)).toBeUndefined();
+    expect(await previewInvitation(db, token, SNACKDAY_ORGANIZATION_ID)).toBeUndefined();
   });
 
   it("returns undefined once the invitation expires", async () => {
     const { token } = await seedInvitation();
     await config.db.exec("UPDATE invitations SET expires_at = '2020-01-01T00:00:00.000Z'");
 
-    expect(await previewInvitation(db, token)).toBeUndefined();
+    expect(await previewInvitation(db, token, SNACKDAY_ORGANIZATION_ID)).toBeUndefined();
   });
 
   it("returns undefined once the invitation is accepted", async () => {
     const { token } = await seedInvitation();
     await acceptAs(await signIn("second-adult"), token);
 
-    expect(await previewInvitation(db, token)).toBeUndefined();
+    expect(await previewInvitation(db, token, SNACKDAY_ORGANIZATION_ID)).toBeUndefined();
   });
 });
 
 describe("invitationAcceptedBy", () => {
   it("resolves the team for the adult who accepted, and for no one else", async () => {
     const { token } = await seedInvitation();
-    expect(await invitationAcceptedBy(db, token, DEV_PERSON_ID)).toBeUndefined();
+    expect(
+      await invitationAcceptedBy(db, token, DEV_PERSON_ID, SNACKDAY_ORGANIZATION_ID),
+    ).toBeUndefined();
 
     await acceptAs(await signIn("second-adult"), token);
 
-    expect(await invitationAcceptedBy(db, token, "person_dev_second_adult")).toEqual({
+    expect(
+      await invitationAcceptedBy(db, token, "person_dev_second_adult", SNACKDAY_ORGANIZATION_ID),
+    ).toEqual({
       teamName: TEAM_NAME,
       grantedRole: "adult",
     });
     // A DIFFERENT adult — even the inviter — learns nothing from the token.
-    expect(await invitationAcceptedBy(db, token, DEV_PERSON_ID)).toBeUndefined();
-    expect(await invitationAcceptedBy(db, "not-a-real-token", DEV_PERSON_ID)).toBeUndefined();
+    expect(
+      await invitationAcceptedBy(db, token, DEV_PERSON_ID, SNACKDAY_ORGANIZATION_ID),
+    ).toBeUndefined();
+    expect(
+      await invitationAcceptedBy(db, "not-a-real-token", DEV_PERSON_ID, SNACKDAY_ORGANIZATION_ID),
+    ).toBeUndefined();
   });
 });
 

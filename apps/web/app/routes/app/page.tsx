@@ -15,6 +15,7 @@ import { PlayerCardSection } from "../../skills/player-card-section";
 import type { PlayerCardEntry } from "../../skills/player-card-section";
 import { loadPlayerCards } from "../../skills/skill-card";
 import type { PlayerCard } from "../../skills/skill-card";
+import { requestOrganizationId } from "../../tenant/tenant";
 
 type OverviewChild = Omit<RosterEntry, "birthDate"> & { readonly age?: number };
 
@@ -46,9 +47,11 @@ const load = async (c: Context<"/app">): Promise<OverviewData> => {
   const identity = await authenticatedAdult(services.db, services.sessions, c.header("cookie"));
   if (identity === undefined) return { state: "signed-out" };
 
-  const accessible = await listAccessibleTeams(services.db, identity.person.id);
+  const organizationId = await requestOrganizationId(services.db, c);
+  const accessible = await listAccessibleTeams(services.db, identity.person.id, organizationId);
   const first = accessible[0];
   if (first === undefined) return { state: "no-team" };
+  const scope = { teamId: first.team.id, organizationId };
 
   const season = first.seasons[0];
   const entries =
@@ -56,7 +59,7 @@ const load = async (c: Context<"/app">): Promise<OverviewData> => {
       ? []
       : await loadRoster(
           services.db,
-          first.team.id,
+          scope,
           season.id,
           {
             personId: identity.person.id,
@@ -68,13 +71,13 @@ const load = async (c: Context<"/app">): Promise<OverviewData> => {
   const roster = entries.map((entry) => overviewChild(entry, today));
   const lessons = lessonServicesFrom(c);
   const card =
-    lessons === undefined
-      ? undefined
-      : await loadLessonCard(lessons, identity.person.id, first.team.id);
+    lessons === undefined ? undefined : await loadLessonCard(lessons, identity.person.id, scope);
   const lesson =
     card === undefined ? undefined : { ...card, players: answerPlayers(card.progress, roster) };
   const playerCards =
-    lessons === undefined ? [] : cardEntries(await loadPlayerCards(lessons, identity.person.id));
+    lessons === undefined
+      ? []
+      : cardEntries(await loadPlayerCards(lessons, identity.person.id, organizationId));
   return {
     state: "team",
     ...(lesson === undefined ? {} : { lesson }),

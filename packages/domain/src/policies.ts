@@ -10,6 +10,12 @@ export interface PolicyTarget {
   teamId: TeamId;
   seasonId?: SeasonId;
   participantId?: ParticipantId;
+  /** The organization of the request tenant, never one read from the body or the team row. */
+  organizationId?: string;
+}
+export interface PolicyOrganization {
+  id: string;
+  status: string;
 }
 export interface PolicyContext {
   account?: Account;
@@ -24,8 +30,26 @@ export interface PolicyContext {
     role: string;
     status: string;
   }[];
-  team?: { id: string; status: string; createdByPersonId: string };
+  team?: { id: string; status: string; createdByPersonId: string; organizationId: string };
   season?: { id: string; teamId: string; status: string };
+  /** The request tenant's organization row, as stored. */
+  organization?: PolicyOrganization;
+}
+
+const ACTIVE_ORGANIZATION = "active";
+
+function inRequestOrganization(
+  team: { organizationId: string },
+  target: PolicyTarget,
+  organization: PolicyOrganization | undefined,
+): boolean {
+  return (
+    target.organizationId !== undefined &&
+    organization !== undefined &&
+    organization.id === target.organizationId &&
+    organization.status === ACTIVE_ORGANIZATION &&
+    team.organizationId === target.organizationId
+  );
 }
 export type PolicyDenialReason =
   | "no_actor"
@@ -145,6 +169,9 @@ export function evaluatePolicy(
   if (context.teamMemberships !== undefined) {
     const team = context.team;
     if (!team || team.id !== target.teamId || team.status !== "active") {
+      return { allowed: false, reason: "invalid_scope" };
+    }
+    if (!inRequestOrganization(team, target, context.organization)) {
       return { allowed: false, reason: "invalid_scope" };
     }
     if (

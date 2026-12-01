@@ -54,10 +54,11 @@ function seasonView(season: SeasonView): SeasonView {
 export async function loadTeamPage(
   db: Db,
   personId: string,
+  organizationId: string,
   request: TeamPageRequest,
   clock: Clock,
 ): Promise<TeamPageData> {
-  const accessible = await listAccessibleTeams(db, personId);
+  const accessible = await listAccessibleTeams(db, personId, organizationId);
   if (accessible.length === 0 && request.teamId === undefined) return { state: "no-team" };
 
   const selected =
@@ -73,10 +74,11 @@ export async function loadTeamPage(
       : seasons.find((candidate) => candidate.id === request.seasonId);
   if (request.seasonId !== undefined && season === undefined) return { state: "not-found" };
 
-  const members = await loadTeamMembers(db, selected.team.id, personId);
-  const feed = await loadCalendarFeedStatus(db, selected.team.id, personId);
+  const scope = { teamId: selected.team.id, organizationId };
+  const members = await loadTeamMembers(db, scope, personId);
+  const feed = await loadCalendarFeedStatus(db, scope, personId);
   if (members === undefined || feed === undefined) return { state: "not-found" };
-  const invitations = await loadTeamInvitations(db, selected.team.id, personId, clock);
+  const invitations = await loadTeamInvitations(db, scope, personId, clock);
 
   const viewer = members.find((member) => member.personId === personId);
   return {

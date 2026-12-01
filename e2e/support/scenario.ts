@@ -10,6 +10,7 @@ import { chromium } from "playwright-core";
 import type { Browser } from "playwright-core";
 
 import { seedDatabase } from "../../apps/web/app/dev/seed-database";
+import { BALLPLAYER_ORGANIZATION_ID } from "../../apps/web/app/lib/server/organizations";
 
 const WEB_ROOT = fileURLToPath(new URL("../../apps/web/", import.meta.url));
 const SERVER_ENTRY = fileURLToPath(new URL("./offline-scenario-server.ts", import.meta.url));
@@ -24,6 +25,13 @@ const UNREACHABLE_PROXY = {
 };
 
 export type Brand = "snackday" | "ballplayer" | "coach";
+
+/**
+ * Every seeded team lives in the Snackday organization, and a host shows only
+ * its own organization's teams. A Ballplayer scenario moves them all into the
+ * Ballplayer organization so the Ballplayer host can read their cards.
+ */
+export const SEED_TEAMS_IN_BALLPLAYER_SQL = `UPDATE teams SET organization_id = '${BALLPLAYER_ORGANIZATION_ID}'`;
 
 const BRAND_HOSTS: Readonly<Record<Exclude<Brand, "snackday">, string>> = {
   ballplayer: BALLPLAYER_HOST,

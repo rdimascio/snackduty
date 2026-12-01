@@ -10,6 +10,7 @@ import TeamSeasonFormIsland from "../../../islands/team-season-form";
 import { appServices } from "../../../lib/server/app-services";
 import { authenticatedAdult } from "../../../lib/server/identity";
 import { loadTeamPage } from "../../../team/team-page-data";
+import { requestOrganizationId } from "../../../tenant/tenant";
 import type { SeasonView, TeamPageData, TeamPageTeam } from "../../../team/team-page-data";
 import { formatDate, MemberList, roleLabel, SectionCard } from "../../../team/team-view";
 
@@ -28,6 +29,7 @@ const load = async (c: Context<"/app/team">): Promise<TeamPageData> => {
   const data = await loadTeamPage(
     services.db,
     identity.person.id,
+    await requestOrganizationId(services.db, c),
     { teamId: queryValue(c, "team"), seasonId: queryValue(c, "season") },
     services.clock,
   );

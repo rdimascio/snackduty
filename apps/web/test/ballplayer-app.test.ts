@@ -13,6 +13,10 @@ import { identityServices } from "../app/lib/server/identity";
 import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
 import {
+  BALLPLAYER_ORGANIZATION_ID,
+  SNACKDAY_ORGANIZATION_ID,
+} from "../app/lib/server/organizations";
+import {
   BALLPLAYER_CONTENT_SECURITY_POLICY,
   SNACKDAY_CONTENT_SECURITY_POLICY,
 } from "../app/server/content-security-policy";
@@ -92,31 +96,38 @@ async function personIdOf(cookie: string): Promise<string> {
   return ((await json(session)) as { person: { id: string } }).person.id;
 }
 
-async function post(cookie: string, path: string, body?: unknown) {
+async function post(cookie: string, path: string, body?: unknown, host = BALLPLAYER_HOST) {
   return app.handle("POST", path, {
-    headers: { ...sameOrigin, cookie },
+    headers: { ...sameOrigin, cookie, host },
     ...(body === undefined ? {} : { body }),
   });
 }
 
-async function seedTeam(cookie: string) {
-  const team = await post(cookie, "/api/teams", { name: "Coach Pitch Comets" });
+async function seedTeam(cookie: string, host = BALLPLAYER_HOST) {
+  const team = await post(cookie, "/api/teams", { name: "Coach Pitch Comets" }, host);
   expect(team.status).toBe(201);
   const teamId = ((await json(team)) as { team: { id: string } }).team.id;
-  const season = await post(cookie, `/api/teams/${teamId}/seasons`, {
-    label: "Fall 2026",
-    startDate: "2026-09-01",
-    endDate: "2026-12-01",
-    timeZone: "America/Los_Angeles",
-  });
+  const season = await post(
+    cookie,
+    `/api/teams/${teamId}/seasons`,
+    {
+      label: "Fall 2026",
+      startDate: "2026-09-01",
+      endDate: "2026-12-01",
+      timeZone: "America/Los_Angeles",
+    },
+    host,
+  );
   expect(season.status).toBe(201);
   const seasonId = ((await json(season)) as { season: { id: string } }).season.id;
   const participantIds: string[] = [];
   for (const displayName of ["Casey Kid", "Rowan Kid"]) {
-    const child = await post(cookie, `/api/teams/${teamId}/seasons/${seasonId}/participants`, {
-      displayName,
-      birthDate: "2020-04-09",
-    });
+    const child = await post(
+      cookie,
+      `/api/teams/${teamId}/seasons/${seasonId}/participants`,
+      { displayName, birthDate: "2020-04-09" },
+      host,
+    );
     expect(child.status).toBe(201);
     participantIds.push(
       ((await json(child)) as { participant: { participantId: string } }).participant.participantId,
@@ -337,6 +348,64 @@ describe("Ballplayer /app for each role", () => {
     expect(html).toContain('type="application/json" data-lesto-island-mount');
     expect(executableInlineScripts(html)).toEqual([]);
     expect(findThirdPartyRisks(withoutIslandMounts(html), "markup")).toEqual([]);
+  });
+});
+
+describe("Ballplayer /app organization scope", () => {
+  async function snackdayTeamWithCasey() {
+    const ownerCookie = await signIn();
+    const team = await seedTeam(ownerCookie, SNACKDAY_HOST);
+    return { ownerCookie, ...team };
+  }
+
+  async function organizationOf(teamId: string) {
+    return sql.prepare("SELECT organization_id FROM teams WHERE id = ?").get([teamId]);
+  }
+
+  it("creates a team in the organization of the host it was created on", async () => {
+    const ballplayer = await seedTeam(await signIn());
+    const snackday = await snackdayTeamWithCasey();
+
+    expect(await organizationOf(ballplayer.teamId)).toEqual({
+      organization_id: BALLPLAYER_ORGANIZATION_ID,
+    });
+    expect(await organizationOf(snackday.teamId)).toEqual({
+      organization_id: SNACKDAY_ORGANIZATION_ID,
+    });
+  });
+
+  it("shows the owner of a Snackday team no cards on the Ballplayer host", async () => {
+    const { ownerCookie } = await snackdayTeamWithCasey();
+
+    const { status, html } = await ballplayerApp(ownerCookie);
+
+    expect(status).toBe(200);
+    expect(html).toContain("No player cards yet");
+    expect(cardLabels(html)).toEqual([]);
+    expect(html).not.toContain("Casey");
+    expect(html).not.toContain("Coach Pitch Comets");
+  });
+
+  it("answers a Ballplayer team as missing on the Snackday host, and a Snackday team on Ballplayer", async () => {
+    const ownerCookie = await signIn();
+    const ballplayer = await seedTeam(ownerCookie);
+    const snackday = await seedTeam(ownerCookie, SNACKDAY_HOST);
+
+    const read = (teamId: string, host: string) =>
+      app.handle("GET", `/api/teams/${teamId}`, { headers: { cookie: ownerCookie, host } });
+    expect((await read(ballplayer.teamId, BALLPLAYER_HOST)).status).toBe(200);
+    expect((await read(snackday.teamId, SNACKDAY_HOST)).status).toBe(200);
+    for (const [teamId, host] of [
+      [ballplayer.teamId, SNACKDAY_HOST],
+      [snackday.teamId, BALLPLAYER_HOST],
+    ] as const) {
+      const response = await read(teamId, host);
+      expect({ host, status: response.status, body: await json(response) }).toEqual({
+        host,
+        status: 404,
+        body: { error: "team not found" },
+      });
+    }
   });
 });
 

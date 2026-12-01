@@ -35,7 +35,8 @@ import { authorizeTeamOperation } from "../lib/server/authorization";
 import { isValidTimeZone } from "../lib/server/event-time";
 import { authenticatedAdult, people } from "../lib/server/identity";
 import { guardianRelationships, memberships, participants } from "../lib/server/roster";
-import { seasonLessonAgeBand, seasons, teamAccess } from "../lib/server/teams";
+import { requestTeamScope, seasonLessonAgeBand, seasons, teamAccess } from "../lib/server/teams";
+import type { TeamScope } from "../lib/server/teams";
 import { appendCheckPassed } from "../skills/skill-events";
 import type { LessonCatalog } from "./catalog";
 
@@ -195,9 +196,10 @@ export async function isManagingGuardian(tx: Db, personId: string, participantId
 export async function mayManageParticipant(
   tx: Db,
   personId: string,
-  teamId: string,
+  scope: TeamScope,
   participantId: string,
 ): Promise<boolean> {
+  const { teamId, organizationId } = scope;
   if (!(await isManagingGuardian(tx, personId, participantId))) return false;
   for (const seasonId of await rosteredSeasonIds(tx, teamId, participantId)) {
     if (
@@ -205,6 +207,7 @@ export async function mayManageParticipant(
         teamId,
         seasonId,
         participantId,
+        organizationId,
       })
     ) {
       return true;
@@ -218,15 +221,17 @@ export const COACH_CARD_READ_PERMISSION = "roster.manage";
 async function coachesRosteredParticipant(
   tx: Db,
   personId: string,
-  teamId: string,
+  scope: TeamScope,
   participantId: string,
 ): Promise<boolean> {
+  const { teamId, organizationId } = scope;
   for (const seasonId of await rosteredSeasonIds(tx, teamId, participantId)) {
     if (
       await authorizeTeamOperation(tx, personId, COACH_CARD_READ_PERMISSION, {
         teamId,
         seasonId,
         participantId,
+        organizationId,
       })
     ) {
       return true;
@@ -238,12 +243,12 @@ async function coachesRosteredParticipant(
 export async function mayReadParticipantCard(
   tx: Db,
   personId: string,
-  teamId: string,
+  scope: TeamScope,
   participantId: string,
 ): Promise<boolean> {
   return (
-    (await mayManageParticipant(tx, personId, teamId, participantId)) ||
-    (await coachesRosteredParticipant(tx, personId, teamId, participantId))
+    (await mayManageParticipant(tx, personId, scope, participantId)) ||
+    (await coachesRosteredParticipant(tx, personId, scope, participantId))
   );
 }
 
@@ -356,11 +361,11 @@ const lessonNotFound = { ok: false, status: 404, error: "lesson not found" } as 
 export async function readTeamLesson(
   services: LessonServices,
   personId: string,
-  teamId: string,
+  scope: TeamScope,
 ): Promise<LessonResult<TeamLessonView>> {
   const lessons = await services.catalog.load();
   const { db } = services;
-  const access = await teamAccess(db, teamId, personId);
+  const access = await teamAccess(db, scope, personId);
   if (access === undefined) return teamNotFound;
   const current = await currentTeamLesson(services, lessons, db, access.team.id);
   if (current === undefined) return lessonNotFound;
@@ -370,7 +375,7 @@ export async function readTeamLesson(
   const answers = await episodeAnswers(db, lesson, roster);
   const progress = [];
   for (const participantId of roster) {
-    if (await mayManageParticipant(db, personId, access.team.id, participantId)) {
+    if (await mayManageParticipant(db, personId, scope, participantId)) {
       progress.push({
         participantId,
         answers: answers
@@ -404,12 +409,12 @@ RETURNING id`;
 export async function recordLessonAnswer(
   services: LessonServices,
   personId: string,
-  teamId: string,
+  scope: TeamScope,
   input: LessonAnswerInput,
 ): Promise<LessonResult<{ answer: LessonAnswerRecord; feedback: string }>> {
   const lessons = await services.catalog.load();
   return services.db.transaction(async (tx) => {
-    const access = await teamAccess(tx, teamId, personId);
+    const access = await teamAccess(tx, scope, personId);
     if (access === undefined) return teamNotFound;
     const current = await currentTeamLesson(services, lessons, tx, access.team.id);
     if (current === undefined) return lessonNotFound;
@@ -419,7 +424,7 @@ export async function recordLessonAnswer(
     if (input.answer >= item.choices.length) {
       return { ok: false, status: 400, error: "answer is out of range" };
     }
-    if (!(await mayManageParticipant(tx, personId, access.team.id, input.participantId))) {
+    if (!(await mayManageParticipant(tx, personId, scope, input.participantId))) {
       return { ok: false, status: 404, error: "participant not found" };
     }
 
@@ -472,7 +477,11 @@ async function readCurrentLesson(
 ) {
   const identity = await authenticatedAdult(services.db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
-  const outcome = await readTeamLesson(services, identity.person.id, c.param("teamId"));
+  const outcome = await readTeamLesson(
+    services,
+    identity.person.id,
+    await requestTeamScope(services.db, c, c.param("teamId")),
+  );
   return outcome.ok ? c.json(outcome.value) : c.json({ error: outcome.error }, outcome.status);
 }
 
@@ -484,17 +493,23 @@ async function answerCurrentLesson(
   const identity = await authenticatedAdult(services.db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
   const input = c.valid(lessonAnswerInputSchema);
-  const outcome = await recordLessonAnswer(services, identity.person.id, c.param("teamId"), input);
+  const outcome = await recordLessonAnswer(
+    services,
+    identity.person.id,
+    await requestTeamScope(services.db, c, c.param("teamId")),
+    input,
+  );
   return outcome.ok ? c.json(outcome.value) : c.json({ error: outcome.error }, outcome.status);
 }
 
 export async function loadLessonCard(
   services: LessonServices,
   personId: string,
-  teamId: string,
+  scope: TeamScope,
 ): Promise<LessonCardData | undefined> {
+  const { teamId } = scope;
   try {
-    const outcome = await readTeamLesson(services, personId, teamId);
+    const outcome = await readTeamLesson(services, personId, scope);
     if (!outcome.ok) return undefined;
     const { lesson, progress, completedParticipants } = outcome.value;
     return completedParticipants === undefined

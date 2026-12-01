@@ -7,7 +7,8 @@ import type { SessionService as Sessions } from "../lib/server/application-contr
 import { authenticatedAdult, people } from "../lib/server/identity";
 import { participants } from "../lib/server/roster";
 import { listAccessibleTeams } from "../lib/server/team-reads";
-import { teamAccess } from "../lib/server/teams";
+import { requestTeamScope, teamAccess } from "../lib/server/teams";
+import type { TeamScope } from "../lib/server/teams";
 import { mayReadParticipantCard, teamParticipantIds } from "../lessons/lessons";
 import type { LessonResult } from "../lessons/lessons";
 import { participantSkillEvents, rateParticipant } from "./skill-events";
@@ -44,13 +45,13 @@ async function participantLabel(tx: Db, participantId: string): Promise<string |
 export async function readSkillCard(
   services: SkillCardServices,
   personId: string,
-  teamId: string,
+  scope: TeamScope,
   participantId: string,
 ): Promise<LessonResult<Card>> {
   const { db } = services;
-  const access = await teamAccess(db, teamId, personId);
+  const access = await teamAccess(db, scope, personId);
   if (access === undefined) return teamNotFound;
-  if (!(await mayReadParticipantCard(db, personId, access.team.id, participantId))) {
+  if (!(await mayReadParticipantCard(db, personId, scope, participantId))) {
     return participantNotFound;
   }
   return {
@@ -59,13 +60,18 @@ export async function readSkillCard(
   };
 }
 
-async function readablePlayerCards(tx: Db, personId: string): Promise<PlayerCard[]> {
+async function readablePlayerCards(
+  tx: Db,
+  personId: string,
+  organizationId: string,
+): Promise<PlayerCard[]> {
   const cards: PlayerCard[] = [];
   const carded = new Set<string>();
-  for (const { team } of await listAccessibleTeams(tx, personId)) {
+  for (const { team } of await listAccessibleTeams(tx, personId, organizationId)) {
+    const scope = { teamId: team.id, organizationId };
     for (const participantId of await teamParticipantIds(tx, team.id)) {
       if (carded.has(participantId)) continue;
-      if (!(await mayReadParticipantCard(tx, personId, team.id, participantId))) continue;
+      if (!(await mayReadParticipantCard(tx, personId, scope, participantId))) continue;
       carded.add(participantId);
       cards.push({
         participantId,
@@ -81,16 +87,18 @@ async function readablePlayerCards(tx: Db, personId: string): Promise<PlayerCard
 export async function readPlayerCards(
   services: SkillCardServices,
   personId: string,
+  organizationId: string,
 ): Promise<readonly PlayerCard[]> {
-  return readablePlayerCards(services.db, personId);
+  return readablePlayerCards(services.db, personId, organizationId);
 }
 
 export async function loadPlayerCards(
   services: SkillCardServices,
   personId: string,
+  organizationId: string,
 ): Promise<readonly PlayerCard[]> {
   try {
-    return await readPlayerCards(services, personId);
+    return await readPlayerCards(services, personId, organizationId);
   } catch {
     console.warn(JSON.stringify({ level: "warn", event: "skills.player_cards_unavailable" }));
     return [];
@@ -107,7 +115,7 @@ async function readParticipantSkillCard(
   const outcome = await readSkillCard(
     services,
     identity.person.id,
-    c.param("teamId"),
+    await requestTeamScope(services.db, c, c.param("teamId")),
     c.param("participantId"),
   );
   return outcome.ok ? c.json(outcome.value) : c.json({ error: outcome.error }, outcome.status);

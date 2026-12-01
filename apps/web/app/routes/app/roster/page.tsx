@@ -5,6 +5,7 @@ import { lessonServicesFrom } from "../../../lessons/lessons";
 import { loadRosterPage } from "../../../roster/roster-data";
 import type { RosterPageData } from "../../../roster/roster-data";
 import { RosterPage } from "../../../roster/roster-view";
+import { requestOrganizationId } from "../../../tenant/tenant";
 
 const load = async (c: Context<"/app/roster">): Promise<RosterPageData> => {
   const services = appServices(c);
@@ -12,6 +13,7 @@ const load = async (c: Context<"/app/roster">): Promise<RosterPageData> => {
   const data = await loadRosterPage(
     services,
     c.header("cookie"),
+    await requestOrganizationId(services.db, c),
     { teamId: c.query("team"), seasonId: c.query("season") },
     lessonServicesFrom(c) !== undefined,
   );

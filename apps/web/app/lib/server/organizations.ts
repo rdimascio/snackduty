@@ -3,7 +3,8 @@
  * solo coach are each one organization; a team belongs to exactly one through
  * `teams.organization_id`. Hostnames, modules and admin memberships hang off
  * the organization. `app/tenant/tenant.ts` reads the hostnames and modules to
- * resolve a request's tenant; nothing authorizes on these tables yet.
+ * resolve a request's tenant, and `authorizationContext` (`authorization.ts`)
+ * scopes every team to that tenant's organization.
  */
 
 import { defineTable, integer, text } from "@lesto/db";

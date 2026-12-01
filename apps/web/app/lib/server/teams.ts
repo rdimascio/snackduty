@@ -18,7 +18,9 @@ import { z } from "zod";
 
 import { accounts, authenticatedAdult, people } from "./identity";
 import { authorizationContext, authorizeTeamOperation } from "./authorization";
-import { organizations, SNACKDAY_ORGANIZATION_ID } from "./organizations";
+import { organizations } from "./organizations";
+import { requestOrganizationId } from "../../tenant/tenant";
+import type { HostHeaderSource } from "../../tenant/tenant";
 
 const teamsV004 = defineTable("teams", {
   id: text("id").primaryKey(),
@@ -202,8 +204,16 @@ export function grantedAccess(
  *   unknown roles — resolves to undefined, and callers answer the same 404 a
  *   missing team gets: existence itself is never disclosed, never a 403.
  */
-export async function teamAccess(tx: Db, teamId: string, personId: string) {
-  const evidence = await authorizationContext(tx, personId, { teamId });
+export interface TeamScope {
+  readonly teamId: string;
+  readonly organizationId: string;
+}
+
+export async function teamAccess(tx: Db, scope: TeamScope, personId: string) {
+  const evidence = await authorizationContext(tx, personId, {
+    teamId: scope.teamId,
+    organizationId: scope.organizationId,
+  });
   if (evidence === undefined) return undefined;
   const permits = (permission: import("@snackday/domain").DomainPermission) =>
     evaluatePolicy(evidence.actor, permission, evidence.context).allowed;
@@ -221,16 +231,35 @@ export async function teamAccess(tx: Db, teamId: string, personId: string) {
   };
 }
 
-export async function manageableActiveTeam(tx: Db, teamId: string, personId: string) {
-  const access = await teamAccess(tx, teamId, personId);
+/** The team a request names, scoped to the request tenant's organization. */
+export async function requestTeamScope(
+  db: Db,
+  request: HostHeaderSource,
+  teamId: string,
+): Promise<TeamScope> {
+  return { teamId, organizationId: await requestOrganizationId(db, request) };
+}
+
+/**
+ * The team's own organization as its scope, for an actor-less background job
+ * that runs with no request and so has no request tenant. Never call it from a
+ * request handler: there the scope comes from `requestTeamScope`.
+ */
+export async function storedTeamScope(db: Db, teamId: string): Promise<TeamScope | undefined> {
+  const row = await db.select().from(teams).where(eq(teams.id, teamId)).get();
+  return row === undefined ? undefined : { teamId, organizationId: row.organizationId };
+}
+
+export async function manageableActiveTeam(tx: Db, scope: TeamScope, personId: string) {
+  const access = await teamAccess(tx, scope, personId);
   return access?.capabilities.manage ? access.team : undefined;
 }
-export async function ownedActiveTeam(tx: Db, teamId: string, personId: string) {
-  const access = await teamAccess(tx, teamId, personId);
+export async function ownedActiveTeam(tx: Db, scope: TeamScope, personId: string) {
+  const access = await teamAccess(tx, scope, personId);
   return access?.capabilities.delegate ? access.team : undefined;
 }
-export async function readableActiveTeam(tx: Db, teamId: string, personId: string) {
-  return (await teamAccess(tx, teamId, personId))?.team;
+export async function readableActiveTeam(tx: Db, scope: TeamScope, personId: string) {
+  return (await teamAccess(tx, scope, personId))?.team;
 }
 
 export const createTeamInputSchema = z.strictObject({
@@ -285,7 +314,7 @@ async function createTeam(c: Context<"/api/teams">, db: Db, sessions: Sessions, 
       createdByPersonId: identity.person.id,
       createdAt: now,
       updatedAt: now,
-      organizationId: SNACKDAY_ORGANIZATION_ID,
+      organizationId: await requestOrganizationId(db, c),
     })
     .returning()
     .get();
@@ -303,8 +332,9 @@ async function createSeason(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const input = c.valid(createSeasonInputSchema);
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
   const season = await db.transaction(async (tx) => {
-    const team = await manageableActiveTeam(tx, c.param("teamId"), identity.person.id);
+    const team = await manageableActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return null;
 
     const now = new Date(clock()).toISOString();
@@ -334,7 +364,11 @@ async function readTeam(c: Context<"/api/teams/:teamId">, db: Db, sessions: Sess
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
 
-  const team = await readableActiveTeam(db, c.param("teamId"), identity.person.id);
+  const team = await readableActiveTeam(
+    db,
+    await requestTeamScope(db, c, c.param("teamId")),
+    identity.person.id,
+  );
   if (team === undefined) return c.json(notFound, 404);
 
   const seasonRows = await db
@@ -367,8 +401,9 @@ async function setSeasonLessonAgeBand(
   if (identity === undefined) return c.json(unauthorized, 401);
 
   const input = c.valid(seasonLessonAgeBandInputSchema);
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
   const outcome = await db.transaction(async (tx) => {
-    const team = await readableActiveTeam(tx, c.param("teamId"), identity.person.id);
+    const team = await readableActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return "no-team" as const;
     const season = await tx
       .select()
@@ -389,6 +424,7 @@ async function setSeasonLessonAgeBand(
       {
         teamId: team.id,
         seasonId: season.id,
+        organizationId: scope.organizationId,
       },
     );
     if (!permitted) return "forbidden" as const;
@@ -416,8 +452,9 @@ async function setCoCoachRole(
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
 
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
   const outcome = await db.transaction(async (tx) => {
-    const team = await ownedActiveTeam(tx, c.param("teamId"), identity.person.id);
+    const team = await ownedActiveTeam(tx, scope, identity.person.id);
     if (team === undefined) return "no-team" as const;
     if (team.createdByPersonId === c.param("personId")) return "owner" as const;
 

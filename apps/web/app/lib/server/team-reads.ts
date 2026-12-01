@@ -13,8 +13,17 @@ import {
   projectGuardian,
   projectParticipant,
 } from "./roster";
-import { adultMemberships, projectSeason, projectTeam, seasons, teamAccess, teams } from "./teams";
-import type { TeamAccessLevel } from "./teams";
+import {
+  adultMemberships,
+  projectSeason,
+  projectTeam,
+  requestTeamScope,
+  seasons,
+  teamAccess,
+  teams,
+} from "./teams";
+import type { TeamAccessLevel, TeamScope } from "./teams";
+import { requestOrganizationId } from "../../tenant/tenant";
 
 const unauthorized = { error: "authentication required" } as const;
 const teamNotFound = { error: "team not found" } as const;
@@ -33,11 +42,17 @@ function requirePerson<T>(peopleById: Map<string, T>, personId: string): T {
 // each entry carries its access level — "manage" for creators, owners, and
 // coaches, "read" for adult-role members — so surfaces can render read-only
 // versus management affordances without re-deriving authorization.
-export async function listAccessibleTeams(db: Db, personId: string) {
+export async function listAccessibleTeams(db: Db, personId: string, organizationId: string) {
   const createdRows = await db
     .select()
     .from(teams)
-    .where(and(eq(teams.createdByPersonId, personId), eq(teams.status, "active")))
+    .where(
+      and(
+        eq(teams.createdByPersonId, personId),
+        eq(teams.status, "active"),
+        eq(teams.organizationId, organizationId),
+      ),
+    )
     .all();
 
   const membershipRows = await db
@@ -55,12 +70,18 @@ export async function listAccessibleTeams(db: Db, personId: string) {
       : await db
           .select()
           .from(teams)
-          .where(and(inList(teams.id, memberTeamIds), eq(teams.status, "active")))
+          .where(
+            and(
+              inList(teams.id, memberTeamIds),
+              eq(teams.status, "active"),
+              eq(teams.organizationId, organizationId),
+            ),
+          )
           .all();
 
   const authorized = [];
   for (const candidate of [...createdRows, ...memberRows]) {
-    const access = await teamAccess(db, candidate.id, personId);
+    const access = await teamAccess(db, { teamId: candidate.id, organizationId }, personId);
     if (access !== undefined) authorized.push(access);
   }
   const accessByTeamId = new Map(authorized.map((access) => [access.team.id, access]));
@@ -112,7 +133,9 @@ async function listTeams(c: Context<"/api/teams">, db: Db, sessions: Sessions) {
   if (identity === undefined) return c.json(unauthorized, 401);
 
   return c.json(
-    teamDirectorySchema.parse({ teams: await listAccessibleTeams(db, identity.person.id) }),
+    teamDirectorySchema.parse({
+      teams: await listAccessibleTeams(db, identity.person.id, await requestOrganizationId(db, c)),
+    }),
   );
 }
 
@@ -214,13 +237,20 @@ export type RosterEntry = Omit<ParticipantProjection, "birthDate"> & {
  */
 export async function loadRoster(
   db: Db,
-  teamId: string,
+  scope: TeamScope,
   seasonId: string,
   viewer: RosterViewer,
   clock: Clock = Date.now,
 ): Promise<RosterEntry[]> {
   // A caller-supplied or cached access hint is never a privacy boundary.
-  if (!(await authorizeTeamOperation(db, viewer.personId, "roster.read", { teamId, seasonId })))
+  const { teamId, organizationId } = scope;
+  if (
+    !(await authorizeTeamOperation(db, viewer.personId, "roster.read", {
+      teamId,
+      seasonId,
+      organizationId,
+    }))
+  )
     return [];
   const participantRows = await activeSeasonParticipantRows(db, teamId, seasonId);
   if (participantRows.length === 0) return [];
@@ -233,6 +263,7 @@ export async function loadRoster(
         teamId,
         seasonId,
         participantId,
+        organizationId,
       })
     )
       readableParticipantIds.add(participantId);
@@ -303,7 +334,8 @@ async function readRoster(
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
 
-  const access = await teamAccess(db, c.param("teamId"), identity.person.id);
+  const scope = await requestTeamScope(db, c, c.param("teamId"));
+  const access = await teamAccess(db, scope, identity.person.id);
   if (access === undefined) return c.json(teamNotFound, 404);
 
   const season = await db
@@ -323,7 +355,7 @@ async function readRoster(
     rosterResponseSchema.parse({
       roster: await loadRoster(
         db,
-        access.team.id,
+        scope,
         season.id,
         {
           personId: identity.person.id,
