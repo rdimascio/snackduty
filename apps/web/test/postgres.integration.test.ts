@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { rawChanges } from "@lesto/db";
 import { Schema } from "@lesto/migrate";
 import { z } from "zod";
+import { ACCOUNT_ERASE_CONFIRMATION } from "@snackday/domain";
 import {
   abortUnless,
   EvidenceChangedError,
@@ -732,6 +733,51 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
         .prepare("SELECT role, status FROM adult_memberships WHERE id = ?")
         .get(["adult_membership_feed_member"]),
     ).toEqual({ role: "coach", status: "active" });
+  }, 30_000);
+
+  it("keeps a team owner when two co-owners erase their accounts at once on two pools", async () => {
+    const runtime = await boot();
+    const peer = await boot();
+    const creator = await adult(runtime, "erase_creator");
+    const coOwner = await adult(runtime, "erase_co_owner");
+    const created = await runtime.app.handle("POST", "/api/teams", {
+      headers: headers(creator),
+      body: { name: "Postgres erasure" },
+    });
+    expect(created.status).toBe(201);
+    const { team } = z.object({ team: entity }).parse(JSON.parse(created.body));
+    const now = new Date(clock()).toISOString();
+    await runtime.sql
+      .prepare(
+        "INSERT INTO adult_memberships (id, team_id, person_id, role, status, created_at, updated_at) VALUES (?, ?, ?, 'owner', 'active', ?, ?)",
+      )
+      .run(["adult_membership_erase_co_owner", team.id, "person_erase_co_owner", now, now]);
+    const erase = (app: RuntimeApplication, cookie: string) => () =>
+      app.app.handle("POST", "/api/account/erase", {
+        headers: headers(cookie),
+        body: { confirm: ACCOUNT_ERASE_CONFIRMATION },
+      });
+
+    // Reads pass the lock; each erase's batch waits at its first row lock,
+    // after both have read the other as a second owner.
+    const erased = await race(
+      runtime,
+      team.id,
+      [erase(runtime, creator), erase(peer, coOwner)],
+      "LOCK TABLE adult_memberships IN EXCLUSIVE MODE",
+    );
+
+    expect(erased.map((response) => response.status).toSorted()).toEqual([200, 409]);
+    const owners = z
+      .object({ count: z.number() })
+      .parse(
+        await runtime.sql
+          .prepare(
+            "SELECT COUNT(*)::integer AS count FROM people WHERE status = 'active' AND (id IN (SELECT person_id FROM adult_memberships WHERE team_id = ? AND role = 'owner' AND status = 'active') OR id = (SELECT created_by_person_id FROM teams WHERE id = ?))",
+          )
+          .get([team.id, team.id]),
+      );
+    expect(owners.count).toBe(1);
   }, 30_000);
 
   it("rolls back a whole batch when its abortUnless guard fails, and maps it to EvidenceChangedError", async () => {
