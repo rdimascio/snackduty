@@ -14,7 +14,7 @@ import {
 } from "../app/account/account-erase-failure";
 import { ACCOUNT_ERASE_INTERRUPTED, ERASED_ADULT_DISPLAY_NAME } from "../app/lib/server/erasure";
 import { identityServices } from "../app/lib/server/identity";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
 import { storedChildIdentityKey } from "../app/lib/server/people-identity";
 import { D1_MAX_BOUND_PARAMETERS } from "../app/skills/skill-events";

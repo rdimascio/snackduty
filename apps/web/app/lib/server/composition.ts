@@ -2,7 +2,6 @@ import type { SessionService as Sessions } from "./application-contracts";
 import type { Db, Dialect } from "@lesto/db";
 
 import { lesto } from "@lesto/web";
-import { installSchema as installQueueSchema } from "@lesto/queue";
 import type { Lesto } from "@lesto/web";
 import type { Clock } from "./application-contracts";
 import type { LestoAppConfig } from "@lesto/kernel";
@@ -50,10 +49,12 @@ import {
 import type { InvitationRouteOptions } from "./invitations";
 import {
   addOutboxQueuedBy,
+  createInvitationEmail,
   createInvitationOutbox,
-  createInvitationOutboxOperations,
-} from "./invitation-outbox";
-import type { InvitationPayloadCipher } from "./invitation-outbox";
+  moveInvitationEmailToRows,
+} from "./invitation-sends";
+import type { InvitationPayloadCipher } from "./invitation-sends";
+import type { CurrentAfterResponse } from "./email-status";
 import { registerRosterImportRoutes } from "./roster-import";
 import { createRoster, registerRosterRoutes } from "./roster";
 import { addRosterNameKeys } from "./roster-name-keys";
@@ -65,7 +66,11 @@ import { createLessonAnswers, lessonServices, registerLessonRoutes } from "../..
 import type { LessonOptions } from "../../lessons/lessons";
 import { registerSkillCardRoutes } from "../../skills/skill-card";
 import { createSkillEvents } from "../../skills/skill-events";
-import { createLessonRequestOperations, createLessonRequests } from "../../coach/lesson-requests";
+import {
+  createLessonRequestOperations,
+  createLessonRequests,
+  moveLessonRequestEmailToRows,
+} from "../../coach/lesson-requests";
 import type { LessonRequestDelivery } from "../../coach/lesson-requests";
 import { bookingPostRateLimit } from "../../coach/booking-rate-limit";
 import type { CoachBookingServices } from "../../coach/booking-pages";
@@ -163,6 +168,9 @@ export interface ApplicationOptions {
   readonly dialect?: Dialect;
   readonly lessons?: LessonOptions;
   readonly lessonRequestDelivery?: LessonRequestDelivery;
+  /** The current request's `ctx.waitUntil` in a Worker; unset, a request waits for its first send. */
+  readonly currentAfterResponse?: CurrentAfterResponse;
+  readonly inlineSendTimeoutMs?: number;
 }
 export const applicationMigrations = [
   createIdentity,
@@ -188,6 +196,8 @@ export const applicationMigrations = [
   addSignInClaimMarkers,
   addCalendarFeedOneActiveIndex,
   addInvitationAcceptMarkers,
+  moveLessonRequestEmailToRows,
+  moveInvitationEmailToRows,
 ];
 /** Pure composition: callers own service lifecycle and provider selection. */
 function registerLessonSurface(app: Lesto, options: ApplicationOptions): Lesto {
@@ -207,32 +217,53 @@ export function createApplication(options: ApplicationOptions) {
   if ((options.sessions.mode === "development") !== (options.mode === "development")) {
     throw new Error("Session services must match the application environment.");
   }
-  const outbox =
+  const dialect = options.dialect === undefined ? {} : { dialect: options.dialect };
+  const inlineSendTimeout =
+    options.inlineSendTimeoutMs === undefined
+      ? {}
+      : { inlineSendTimeoutMs: options.inlineSendTimeoutMs };
+  const currentAfterResponse =
+    options.currentAfterResponse === undefined
+      ? {}
+      : { currentAfterResponse: options.currentAfterResponse };
+  const invitationEmail =
     options.invitationCipher === undefined
       ? undefined
-      : createInvitationOutboxOperations({
+      : createInvitationEmail({
           sql: options.sql,
-          ...(options.dialect === undefined ? {} : { dialect: options.dialect }),
+          ...dialect,
+          ...inlineSendTimeout,
           deliverer: options.inviteDelivery,
           cipher: options.invitationCipher,
           clock: options.clock,
-          onSchedulingError: () =>
+          onDeliveryError: () =>
+            console.error(JSON.stringify({ level: "error", event: "invitation.delivery_error" })),
+          onEmailFailed: (invitationId) =>
             console.error(
-              JSON.stringify({ level: "error", event: "invitation.scheduling_failed" }),
+              JSON.stringify({
+                level: "error",
+                event: "invitation.email_failed",
+                invitation_id: invitationId,
+              }),
             ),
         });
   const lessonRequests = createLessonRequestOperations({
     sql: options.sql,
-    ...(options.dialect === undefined ? {} : { dialect: options.dialect }),
+    ...dialect,
+    ...inlineSendTimeout,
     clock: options.clock,
     ...(options.lessonRequestDelivery === undefined
       ? {}
       : { delivery: options.lessonRequestDelivery }),
-    onSchedulingError: () =>
-      console.error(JSON.stringify({ level: "error", event: "lesson_request.scheduling_failed" })),
-    onDeliveryFailed: (jobId) =>
+    onDeliveryError: () =>
+      console.error(JSON.stringify({ level: "error", event: "lesson_request.delivery_error" })),
+    onEmailFailed: (lessonRequestId) =>
       console.error(
-        JSON.stringify({ level: "error", event: "lesson_request.delivery_failed", job_id: jobId }),
+        JSON.stringify({
+          level: "error",
+          event: "lesson_request.email_failed",
+          lesson_request_id: lessonRequestId,
+        }),
       ),
   });
   const domainApp = buildApp(
@@ -244,7 +275,8 @@ export function createApplication(options: ApplicationOptions) {
     options.exposeCalendarFeeds ?? options.mode === "development",
     {
       clock: options.clock,
-      ...(outbox === undefined ? {} : { outbox }),
+      ...(invitationEmail === undefined ? {} : { email: invitationEmail }),
+      ...currentAfterResponse,
       verifiedEmails: verifiedRecipientEmails,
     },
   );
@@ -275,22 +307,19 @@ export function createApplication(options: ApplicationOptions) {
       { db: options.db, sql: options.sql, sessions: options.sessions, clock: options.clock },
     ),
     migrations: applicationMigrations,
-    schemas: [(sql) => installQueueSchema(sql, options.dialect ?? "sqlite")],
-    ...(options.dialect === undefined ? {} : { dialect: options.dialect }),
+    ...dialect,
     secure: { originCheck: {} },
     ui: { dialect: "preact", css: "app/styles/app.css" },
   };
   return {
     config,
     services: { db: options.db, sessions: options.sessions, clock: options.clock },
-    outbox,
+    invitationEmail,
     lessonRequests,
     coachBooking: {
       requests: lessonRequests,
-      postLimit: bookingPostRateLimit({
-        sql: options.sql,
-        ...(options.dialect === undefined ? {} : { dialect: options.dialect }),
-      }),
+      ...currentAfterResponse,
+      postLimit: bookingPostRateLimit({ sql: options.sql, ...dialect }),
     } satisfies CoachBookingServices,
   };
 }

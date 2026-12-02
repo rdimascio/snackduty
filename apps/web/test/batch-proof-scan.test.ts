@@ -18,7 +18,6 @@ const TEST_FILE = /\.test\.tsx?$/u;
 
 /** One entry per `.batch(` site that may run without a proof: `file#enclosing function` to why. */
 const UNGUARDED_BATCH_ALLOWLIST: BatchAllowlist = {
-  "coach/lesson-requests.ts#record": "public lesson request form; no actor",
   "lib/server/authentication.ts#challenge": "Apple challenge before sign-in; no actor",
   "lib/server/identity.ts#ensurePersonaRows":
     "no actor: dev sign-in; primary keys refuse a racing insert",
@@ -31,7 +30,6 @@ const UNGUARDED_BATCH_ALLOWLIST: BatchAllowlist = {
 const REMAINING_TRANSACTIONS: Readonly<Record<string, number>> = {
   "dev/seed-database.ts": 1,
   "lib/server/erasure.ts": 0,
-  "lib/server/invitation-outbox.ts": 1,
   "lib/server/invitations.ts": 0,
   "lib/server/roster-import.ts": 0,
   "lib/server/roster.ts": 0,

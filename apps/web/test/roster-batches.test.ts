@@ -64,7 +64,7 @@ async function clearState() {
   between.reset();
   sentBatches.length = 0;
   await config.db.exec(
-    "DELETE FROM event_creation_receipts; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM duty_slots; DELETE FROM event_attendance; DELETE FROM calendar_feed_tokens; DELETE FROM event_occurrences; DELETE FROM event_series; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
+    "DELETE FROM event_creation_receipts; DELETE FROM invitation_sends; DELETE FROM duty_slots; DELETE FROM event_attendance; DELETE FROM calendar_feed_tokens; DELETE FROM event_occurrences; DELETE FROM event_series; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
   await config.db
     .prepare("UPDATE organizations SET status = 'active' WHERE id = ?")
@@ -80,7 +80,7 @@ async function eraseChildRows(sql: SqlDatabase, participantId: string): Promise<
     .prepare("SELECT person_id FROM participants WHERE id = ?")
     .get([participantId])) as { person_id: string };
   for (const statement of [
-    "DELETE FROM invitation_delivery_outbox WHERE invitation_id IN (SELECT id FROM invitations WHERE participant_id = ?)",
+    "DELETE FROM invitation_sends WHERE invitation_id IN (SELECT id FROM invitations WHERE participant_id = ?)",
     "DELETE FROM invitations WHERE participant_id = ?",
     "DELETE FROM memberships WHERE member_participant_id = ?",
     "DELETE FROM guardian_relationships WHERE participant_id = ?",

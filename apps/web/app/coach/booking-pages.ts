@@ -2,6 +2,7 @@ import type { Handler, PageDef } from "@lesto/web";
 
 import type { BookingErrors, BookingValues } from "./booking-form";
 import type { COACH_BOOK_PATH, COACH_BOOK_RETRY_PATH, COACH_BOOK_SENT_PATH } from "./content";
+import type { CurrentAfterResponse } from "../lib/server/email-status";
 import type { LessonRequestOperations } from "./lesson-requests";
 
 export interface BookFormData {
@@ -21,6 +22,7 @@ export interface CoachBookingPagesModule {
 
 export interface CoachBookingServices {
   readonly requests: LessonRequestOperations;
+  readonly currentAfterResponse?: CurrentAfterResponse;
   readonly postLimit: Handler;
 }
 

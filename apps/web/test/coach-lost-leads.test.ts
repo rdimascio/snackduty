@@ -5,14 +5,16 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { lessonRequestSchema } from "../app/coach/booking-form";
-import { PermanentEmailError, recordingEmailTransport } from "../app/lib/server/email";
+import { recordingEmailTransport } from "../app/lib/server/email";
 import type { EmailTransport } from "../app/lib/server/email";
+import { MAX_EMAIL_ATTEMPTS } from "../app/lib/server/email-status";
 import { openRuntimeApplication } from "../runtime";
 import type { RuntimeApplication } from "../runtime";
 import type { RuntimeConfiguration } from "../runtime/config";
 
 const COACH_EMAIL = "coach@example.test";
 const START = Date.parse("2026-11-22T18:00:00.000Z");
+const HOUR_MS = 60 * 60_000;
 
 const REQUEST = lessonRequestSchema.parse({
   parentName: "Pat Parent",
@@ -32,33 +34,21 @@ const PERSONAL_VALUES = [
   REQUEST.city,
   REQUEST.preferredTimes,
   REQUEST.notes ?? "",
+  COACH_EMAIL,
 ];
 
-function expectNoPersonalData(lines: readonly string[]): void {
-  for (const line of lines) {
-    for (const value of PERSONAL_VALUES) {
-      expect({ line, leaked: line.includes(value) }).toEqual({ line, leaked: false });
+/** Every log call holds exactly one argument, and no argument holds a personal value. */
+function loggedLines(calls: readonly (readonly unknown[])[]): string[] {
+  for (const call of calls) {
+    expect(call).toHaveLength(1);
+    for (const argument of call) {
+      const text = typeof argument === "string" ? argument : JSON.stringify(argument);
+      for (const value of PERSONAL_VALUES) {
+        expect({ text, leaked: text.includes(value) }).toEqual({ text, leaked: false });
+      }
     }
   }
-}
-
-function expectFailureLine(lines: readonly string[]): void {
-  const failure = lines.find((line) => line.includes("lesson_request.delivery_failed"));
-  expect(failure).toBeDefined();
-  expect(Object.keys(JSON.parse(failure ?? "{}")).toSorted()).toEqual(["event", "job_id", "level"]);
-}
-
-function countingTransport(
-  inner: EmailTransport,
-): EmailTransport & { readonly calls: () => number } {
-  let calls = 0;
-  return {
-    calls: () => calls,
-    send(message) {
-      calls += 1;
-      return inner.send(message);
-    },
-  };
+  return calls.map(([line]) => String(line));
 }
 
 const directories: string[] = [];
@@ -87,127 +77,177 @@ function configuration(path: string): RuntimeConfiguration {
   } as RuntimeConfiguration;
 }
 
-function boot(path: string, transport: EmailTransport): Promise<RuntimeApplication> {
-  return openRuntimeApplication(configuration(path), {
-    clock: () => START,
-    emailTransport: transport,
-  });
+function boot(
+  path: string,
+  transport: EmailTransport,
+  clock: () => number = () => START,
+): Promise<RuntimeApplication> {
+  return openRuntimeApplication(configuration(path), { clock, emailTransport: transport });
 }
 
-async function outboxStatuses(runtime: RuntimeApplication): Promise<string[]> {
-  const rows = (await runtime.sql.prepare("SELECT status FROM lesson_request_outbox").all()) as {
-    status: string;
-  }[];
-  return rows.map((row) => row.status);
+async function emailState(runtime: RuntimeApplication) {
+  return runtime.sql
+    .prepare("SELECT id, email_status, email_attempts, email_last_error FROM lesson_requests")
+    .get();
 }
 
-const rejecting: EmailTransport = {
-  send: () => Promise.reject(new PermanentEmailError("sender not verified")),
-};
+function rejectingWith(code: string): EmailTransport {
+  return {
+    send: () => Promise.reject(Object.assign(new Error(`${COACH_EMAIL} refused`), { code })),
+  };
+}
 
-describe("a lesson request whose email failed for good", () => {
-  it("is logged without personal data and delivered after the next boot", async () => {
+describe("a lesson request whose email failed", () => {
+  it("stays pending across a restart and the next runtime's retry sends it once", async () => {
     const path = await databasePath();
-    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    const broken = await boot(path, rejecting);
+    const broken = await boot(path, rejectingWith("E_SENDER_NOT_VERIFIED"));
     try {
       await broken.lessonRequests.record(REQUEST);
-      expect((await broken.lessonRequests.runOnce())?.outcome).toBe("failed");
-      expect(await outboxStatuses(broken)).toEqual(["pending"]);
+      expect(await emailState(broken)).toMatchObject({
+        email_status: "pending",
+        email_attempts: 1,
+        email_last_error: "E_SENDER_NOT_VERIFIED",
+      });
     } finally {
       await broken.close();
     }
-    const logged = errors.mock.calls.map(([line]) => String(line));
-    errors.mockRestore();
-    expectFailureLine(logged);
-    expectNoPersonalData(logged);
 
     const recorder = recordingEmailTransport();
-    const counted = countingTransport(recorder);
-    const fixed = await boot(path, counted);
+    const fixed = await boot(path, recorder, () => START + HOUR_MS);
     try {
-      const worker = await fixed.lessonRequests.work({ pollMs: 10 });
-      await worker.stop();
-      await fixed.lessonRequests.drain();
-
-      expect(counted.calls()).toBe(1);
+      expect(await fixed.lessonRequests.retryPendingEmail()).toEqual({
+        claimed: 1,
+        sent: 1,
+        failed: 0,
+      });
       expect(recorder.messages).toHaveLength(1);
       expect(recorder.messages[0]?.to).toBe(COACH_EMAIL);
-      expect(recorder.messages[0]?.idempotencyKey).toMatch(/^lesson-request:lesson_request_/u);
-      expect(await outboxStatuses(fixed)).toEqual(["delivered"]);
-      expect(await fixed.lessonRequests.recoverFailed()).toBe(0);
+      expect(await emailState(fixed)).toMatchObject({ email_status: "sent", email_attempts: 2 });
+      expect((await fixed.lessonRequests.retryPendingEmail(START + 2 * HOUR_MS)).claimed).toBe(0);
     } finally {
       await fixed.close();
     }
   });
 
-  it("logs the final failure from the running worker, the production path", async () => {
-    const path = await databasePath();
-    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    const runtime = await boot(path, rejecting);
+  it("stores a TypeError by name and never the message text", async () => {
+    const runtime = await boot(await databasePath(), {
+      send: () => Promise.reject(new TypeError(`bad address ${COACH_EMAIL}`)),
+    });
     try {
       await runtime.lessonRequests.record(REQUEST);
-      let failed: () => void = () => {};
-      const finished = new Promise<void>((resolve) => {
-        failed = resolve;
+      expect(await emailState(runtime)).toMatchObject({
+        email_status: "pending",
+        email_last_error: "TypeError",
       });
-      const worker = await runtime.lessonRequests.work({
-        pollMs: 10,
-        onJob: (event) => {
-          if (event.outcome === "failed") failed();
-        },
-      });
-      await finished;
-      await worker.stop();
+    } finally {
+      await runtime.close();
+    }
+  });
 
-      const logged = errors.mock.calls.map(([line]) => String(line));
-      expectFailureLine(logged);
-      expectNoPersonalData(logged);
+  it(`is marked failed after ${MAX_EMAIL_ATTEMPTS} attempts, logged by id only, and kept`, async () => {
+    let now = START;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const runtime = await boot(
+      await databasePath(),
+      rejectingWith("E_INTERNAL_SERVER_ERROR"),
+      () => now,
+    );
+    try {
+      const id = await runtime.lessonRequests.record(REQUEST);
+      for (let attempt = 2; attempt <= MAX_EMAIL_ATTEMPTS; attempt += 1) {
+        now += 2 * HOUR_MS;
+        expect((await runtime.lessonRequests.retryPendingEmail()).claimed).toBe(1);
+      }
+      expect(await emailState(runtime)).toEqual({
+        id,
+        email_status: "failed",
+        email_attempts: MAX_EMAIL_ATTEMPTS,
+        email_last_error: "E_INTERNAL_SERVER_ERROR",
+      });
+      now += 2 * HOUR_MS;
+      expect((await runtime.lessonRequests.retryPendingEmail()).claimed).toBe(0);
+
+      const logged = loggedLines(errors.mock.calls);
+      const failures = logged.filter((line) => line.includes("lesson_request.email_failed"));
+      expect(failures).toHaveLength(1);
+      expect(JSON.parse(failures[0] ?? "{}")).toEqual({
+        level: "error",
+        event: "lesson_request.email_failed",
+        lesson_request_id: id,
+      });
     } finally {
       await runtime.close();
       errors.mockRestore();
     }
   });
 
-  it("still starts the worker when a failed job's payload is corrupt", async () => {
-    const path = await databasePath();
+  it("fails a row left pending at the attempt cap without calling the transport", async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    const broken = await boot(path, rejecting);
+    let calls = 0;
+    const counting: EmailTransport = {
+      send() {
+        calls += 1;
+        return Promise.resolve();
+      },
+    };
+    const runtime = await boot(await databasePath(), counting, () => START);
     try {
-      await broken.lessonRequests.record(REQUEST);
-      expect((await broken.lessonRequests.runOnce())?.outcome).toBe("failed");
-      await broken.sql.prepare("UPDATE lesto_jobs SET payload = '{not json'").run();
-    } finally {
-      await broken.close();
-    }
+      const at = new Date(START - HOUR_MS).toISOString();
+      await runtime.sql
+        .prepare(
+          "INSERT INTO lesson_requests (id, parent_name, parent_email, player_age, lesson_type, city, preferred_times, created_at, email_status, email_attempts, email_next_attempt_at) VALUES ('lesson_request_capped', 'Pat Parent', 'pat.parent@example.test', 9, 'private', 'Irvine', 'Evenings', ?, 'pending', ?, ?)",
+        )
+        .run([at, MAX_EMAIL_ATTEMPTS, at]);
 
-    const fixed = await boot(path, recordingEmailTransport());
-    try {
-      const worker = await fixed.lessonRequests.work({ pollMs: 10 });
-      await worker.stop();
+      expect(await runtime.lessonRequests.retryPendingEmail()).toEqual({
+        claimed: 1,
+        sent: 0,
+        failed: 1,
+      });
 
-      const logged = errors.mock.calls.map(([line]) => String(line));
-      expect(logged.some((line) => line.includes("lesson_request.scheduling_failed"))).toBe(true);
+      expect(calls).toBe(0);
+      expect(await emailState(runtime)).toMatchObject({
+        email_status: "failed",
+        email_attempts: MAX_EMAIL_ATTEMPTS,
+      });
+      expect(loggedLines(errors.mock.calls)).toEqual([
+        JSON.stringify({
+          level: "error",
+          event: "lesson_request.email_failed",
+          lesson_request_id: "lesson_request_capped",
+        }),
+      ]);
     } finally {
-      await fixed.close();
+      await runtime.close();
       errors.mockRestore();
     }
   });
 
-  it("does not re-queue a failed job whose request no longer waits", async () => {
-    const path = await databasePath();
-    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    const runtime = await boot(path, rejecting);
+  it("sends once per attempt when two retry runs overlap", async () => {
+    let now = START;
+    let calls = 0;
+    const failsOnce: EmailTransport = {
+      send() {
+        calls += 1;
+        return calls === 1
+          ? Promise.reject(Object.assign(new Error("down"), { code: "E_RATE_LIMIT_EXCEEDED" }))
+          : Promise.resolve();
+      },
+    };
+    const runtime = await boot(await databasePath(), failsOnce, () => now);
     try {
       await runtime.lessonRequests.record(REQUEST);
-      expect((await runtime.lessonRequests.runOnce())?.outcome).toBe("failed");
-      await runtime.sql.prepare("UPDATE lesson_request_outbox SET status = 'cancelled'").run();
+      now += HOUR_MS;
+      const reports = await Promise.all([
+        runtime.lessonRequests.retryPendingEmail(),
+        runtime.lessonRequests.retryPendingEmail(),
+      ]);
 
-      expect(await runtime.lessonRequests.recoverFailed()).toBe(0);
-      expect(await runtime.lessonRequests.runOnce()).toBeNull();
+      expect(reports.map((report) => report.claimed).toSorted()).toEqual([0, 1]);
+      expect(calls).toBe(2);
+      expect(await emailState(runtime)).toMatchObject({ email_status: "sent", email_attempts: 2 });
     } finally {
       await runtime.close();
-      errors.mockRestore();
     }
   });
 });

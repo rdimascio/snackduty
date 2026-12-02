@@ -5,7 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { createApplication } from "../app/lib/server/composition";
 import { identityServices } from "../app/lib/server/identity";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
 import {
   buildEventInput,
@@ -56,7 +56,7 @@ beforeAll(async () => {
 
 async function clearState() {
   await sql.exec(
-    "DELETE FROM event_creation_receipts; DELETE FROM duty_slots; DELETE FROM event_attendance; DELETE FROM event_occurrences; DELETE FROM event_series; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
+    "DELETE FROM event_creation_receipts; DELETE FROM duty_slots; DELETE FROM event_attendance; DELETE FROM event_occurrences; DELETE FROM event_series; DELETE FROM invitation_sends; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
 }
 

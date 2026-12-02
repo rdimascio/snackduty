@@ -10,7 +10,7 @@ import { staticLessonCatalog } from "../app/lessons/catalog";
 import { createApplication } from "../app/lib/server/composition";
 import { DEV_PERSONAS, identityServices } from "../app/lib/server/identity";
 import { BALLPLAYER_ORGANIZATION_ID } from "../app/lib/server/organizations";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
 import { routeBrands, secureBrands } from "../app/server/brand-routing";
 import { registerRuntimePages } from "../runtime/web-surface";
@@ -38,7 +38,7 @@ const app: App = await createApp({ ...config, app: secureBrands(branded) });
 
 async function clearState() {
   await sql.exec(
-    "DELETE FROM team_write_log; DELETE FROM lesson_answers; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM duty_slots; DELETE FROM event_attendance; DELETE FROM calendar_feed_tokens; DELETE FROM event_occurrences; DELETE FROM event_series; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
+    "DELETE FROM team_write_log; DELETE FROM lesson_answers; DELETE FROM invitation_sends; DELETE FROM duty_slots; DELETE FROM event_attendance; DELETE FROM calendar_feed_tokens; DELETE FROM event_occurrences; DELETE FROM event_series; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
 }
 
@@ -488,7 +488,7 @@ const SNAPSHOT_TABLES = [
   "guardian_relationships",
   "adult_memberships",
   "invitations",
-  "invitation_delivery_outbox",
+  "invitation_sends",
   "calendar_feed_tokens",
   "event_series",
   "event_occurrences",

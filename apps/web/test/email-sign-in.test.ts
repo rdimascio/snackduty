@@ -11,12 +11,12 @@ import {
   EMAIL_SIGN_IN_TTL_MS,
 } from "../app/lib/server/email-sign-in";
 import { VERIFIED_SESSION_COOKIE } from "../app/lib/server/identity";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import {
   INVITATION_SENDS_PER_PERSON_PER_WINDOW,
   INVITATION_SENDS_PER_TEAM_PER_WINDOW,
-  invitationOutbox,
-} from "../app/lib/server/invitation-outbox";
+  invitationSends,
+} from "../app/lib/server/invitation-sends";
 import { openRuntimeApplication } from "../runtime";
 import type { RuntimeConfiguration } from "../runtime";
 
@@ -229,10 +229,9 @@ describe("invitation email delivery", () => {
       owner.cookie,
     );
     expect(invited.status).toBe(201);
-    await runtime.outbox?.drain();
 
     const invitation = transport.messages.at(-1);
-    expect(invitation?.to).toBe("helper@example.test");
+    expect(invitation?.to).toEqual(["helper@example.test"]);
     expect(invitation?.subject).toBe("Your Snackday team invitation");
     expect(invitation?.text).toContain('Team: "Falcons"');
     expect(invitation?.text).toContain('Invited by: "Olive Owner"');
@@ -273,7 +272,7 @@ describe("invitation email delivery", () => {
         owner.cookie,
       );
     // The kernel's real-time request limiter would answer 429 long before
-    // 200 HTTP sends, so earlier sends in the window are written as outbox rows.
+    // 200 HTTP sends, so earlier sends in the window are written as send rows.
     const session = await runtime.app.handle("GET", "/api/session", {
       headers: { cookie: owner.cookie },
     });
@@ -285,18 +284,11 @@ describe("invitation email delivery", () => {
       await runtime.db.transaction(async (tx) => {
         for (let index = 0; index < count; index += 1) {
           await tx
-            .insert(invitationOutbox)
+            .insert(invitationSends)
             .values({
-              id: `invitation_delivery_earlier_${invitationId}_${queuedBy}_${index}`,
+              id: `invitation_send_earlier_${invitationId}_${queuedBy}_${index}`,
               invitationId,
-              deliveryKey: `earlier:${invitationId}:${queuedBy}:${index}`,
-              tokenHash: "earlier",
-              encryptedPayload: "earlier",
-              status: "delivered",
               createdAt: at,
-              updatedAt: at,
-              queuedAt: at,
-              deliveredAt: at,
               queuedByPersonId: queuedBy,
             })
             .run();
@@ -341,7 +333,7 @@ describe("invitation email delivery", () => {
     expect((await resendFalcons()).status).toBe(200);
     const latest = await runtime.sql
       .prepare(
-        "SELECT queued_by_person_id FROM invitation_delivery_outbox WHERE delivery_key NOT LIKE 'earlier:%' ORDER BY created_at DESC LIMIT 1",
+        "SELECT queued_by_person_id FROM invitation_sends WHERE id NOT LIKE 'invitation_send_earlier_%' ORDER BY created_at DESC LIMIT 1",
       )
       .get();
     expect(latest).toEqual({ queued_by_person_id: ownerId });

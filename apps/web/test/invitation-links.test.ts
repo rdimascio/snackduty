@@ -13,7 +13,7 @@ import {
   ensureDevelopmentPersona,
   identityServices,
 } from "../app/lib/server/identity";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { emailInviteDeliverer } from "../app/lib/server/invite-email";
 import { BALLPLAYER_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { routeBrands, secureBrands } from "../app/server/brand-routing";
@@ -48,8 +48,8 @@ const application = createApplication({
   }),
   invitationCipher: aesGcmInvitationPayloadCipher(new Uint8Array(32).fill(5)),
 });
-const { config, outbox } = application;
-if (outbox === undefined) throw new Error("The invitation outbox is not configured.");
+const { config, invitationEmail } = application;
+if (invitationEmail === undefined) throw new Error("Invitation email is not configured.");
 const branded = routeBrands(config.app, { ballplayerHome, coachHome });
 await registerRuntimePages(branded);
 const app: App = await createApp({ ...config, app: secureBrands(branded) });
@@ -57,7 +57,7 @@ const app: App = await createApp({ ...config, app: secureBrands(branded) });
 async function clearState() {
   sent.length = 0;
   await sql.exec(
-    "DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
+    "DELETE FROM invitation_sends; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
 }
 
@@ -104,7 +104,6 @@ async function invitedLink(host: string): Promise<URL> {
     },
   });
   expect(invitation.status).toBe(201);
-  await outbox?.drain();
   expect(sent).toHaveLength(1);
   const line = (sent[0]?.text ?? "").split("\n").find((text) => text.startsWith("https://"));
   return new URL(line ?? "");

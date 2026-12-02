@@ -12,7 +12,7 @@ import { SEED_CHILDREN, SEED_TEAMS } from "../app/dev/seed-personas";
 import { applicationMigrations, createApplication } from "../app/lib/server/composition";
 import { identityServices } from "../app/lib/server/identity";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { storedChildIdentityKey, storedGuardianNameKey } from "../app/lib/server/people-identity";
 import {
   addRosterNameKeys,

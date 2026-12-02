@@ -13,7 +13,7 @@ import { staticLessonCatalog } from "../app/lessons/catalog";
 import { parseReelEpisode } from "../app/lessons/reel-contract";
 import { createApplication } from "../app/lib/server/composition";
 import { DEV_PERSONAS, identityServices } from "../app/lib/server/identity";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
 import { D1_MAX_BOUND_PARAMETERS, playerIdFor } from "../app/skills/skill-events";
 import { batchInterference } from "./support/batch-interference";
@@ -118,7 +118,7 @@ async function clearState() {
   pendingRead = undefined;
   readsInterfered = 0;
   await opened.exec(
-    "DELETE FROM skill_events; DELETE FROM lesson_answers; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
+    "DELETE FROM skill_events; DELETE FROM lesson_answers; DELETE FROM invitation_sends; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
   await opened
     .prepare("UPDATE organizations SET status = 'active' WHERE id = ?")
@@ -229,7 +229,7 @@ function together(...writes: ((sql: SqlDatabase) => Promise<void>)[]) {
 function eraseChild(participantId: string) {
   return together(
     run(
-      "DELETE FROM invitation_delivery_outbox WHERE invitation_id IN (SELECT id FROM invitations WHERE participant_id = ?)",
+      "DELETE FROM invitation_sends WHERE invitation_id IN (SELECT id FROM invitations WHERE participant_id = ?)",
       [participantId],
     ),
     run("DELETE FROM invitations WHERE participant_id = ?", [participantId]),

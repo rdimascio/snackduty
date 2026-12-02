@@ -14,8 +14,7 @@ import type { RuntimeApplication, RuntimeApplicationAdapters } from "./applicati
 import type { RuntimeConfiguration, RuntimeEnvironment } from "./config";
 import { runtimeConfiguration } from "./config";
 import { redactingRequestTracer } from "./tracing";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
-import { resendEmailTransport } from "./resend-email";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 
 type ServeRuntime = (app: App, options: GracefulShutdownOptions) => Promise<Server>;
 
@@ -67,19 +66,9 @@ export async function startRuntimeServer(
 ): Promise<RunningRuntimeServer> {
   const application = await openRuntimeApplication(configuration, adapters);
   const serveRuntime = adapters.serve ?? serveWithGracefulShutdown;
-  let closeResources = application.close;
+  const closeResources = application.close;
 
   try {
-    const worker = await application.outbox?.work();
-    const lessonRequestWorker = await application.lessonRequests.work();
-    let resourcesClosed = false;
-    closeResources = async () => {
-      if (resourcesClosed) return;
-      resourcesClosed = true;
-      await worker?.stop();
-      await lessonRequestWorker.stop();
-      await application.close();
-    };
     const server = await serveRuntime(application.app, {
       host: configuration.host,
       port: configuration.port,
@@ -127,14 +116,7 @@ export async function runRuntimeFromEnvironment(
   const invitationCipher =
     adapters.invitationCipher ??
     (decodedKey === undefined ? undefined : aesGcmInvitationPayloadCipher(decodedKey));
-  const emailTransport =
-    adapters.emailTransport ??
-    (configuration.email === undefined
-      ? undefined
-      : resendEmailTransport({
-          apiKey: configuration.email.apiKey,
-          from: configuration.email.from,
-        }));
+  const emailTransport = adapters.emailTransport;
   if (
     (adapters.inviteDelivery !== undefined || emailTransport !== undefined) &&
     invitationCipher === undefined

@@ -12,7 +12,7 @@ import { ERASED_ADULT_DISPLAY_NAME } from "../app/lib/server/erasure";
 import { identityServices } from "../app/lib/server/identity";
 import { storedChildIdentityKey } from "../app/lib/server/people-identity";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { registerRuntimePages } from "../runtime/web-surface";
 
 type Handle = Awaited<ReturnType<typeof createApp>>["handle"];

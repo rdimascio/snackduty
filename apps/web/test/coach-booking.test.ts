@@ -153,16 +153,18 @@ async function countRows(runtime: RuntimeApplication, table: string): Promise<nu
   return Number(rows[0]?.count ?? 0);
 }
 
-async function outboxRows(runtime: RuntimeApplication) {
+async function emailStates(runtime: RuntimeApplication) {
   return (await runtime.sql
-    .prepare("SELECT status, queued_at, delivered_at FROM lesson_request_outbox")
-    .all()) as { status: string; queued_at: string | null; delivered_at: string | null }[];
+    .prepare("SELECT email_status, email_attempts, email_last_error FROM lesson_requests")
+    .all()) as {
+    email_status: string;
+    email_attempts: number;
+    email_last_error: string | null;
+  }[];
 }
 
 async function expectNothingStored(runtime: RuntimeApplication): Promise<void> {
   expect(await countRows(runtime, "lesson_requests")).toBe(0);
-  expect(await countRows(runtime, "lesson_request_outbox")).toBe(0);
-  expect(await countRows(runtime, "lesto_jobs")).toBe(0);
 }
 
 let nextClient = 0;
@@ -246,7 +248,7 @@ describe("the lesson request form on the coach host", () => {
     expect(html).not.toContain("novalidate");
   });
 
-  it("stores one request, queues one email and redirects to the sent page", async () => {
+  it("stores one request, sends one email and redirects to the sent page", async () => {
     const response = await submit(runtime().app, VALID_FORM);
 
     expect(response.status).toBe(303);
@@ -254,10 +256,9 @@ describe("the lesson request form on the coach host", () => {
     expect(policyOf(response)).toBe(COACH_CONTENT_SECURITY_POLICY);
     expect(headerNamed(response, "cache-control")).toBe("private, no-store");
     expect(await countRows(runtime(), "lesson_requests")).toBe(1);
-    expect(await countRows(runtime(), "lesto_jobs")).toBe(1);
-    const [outbox] = await outboxRows(runtime());
-    expect(outbox?.status).toBe("pending");
-    expect(outbox?.queued_at).not.toBeNull();
+    expect(await emailStates(runtime())).toEqual([
+      { email_status: "sent", email_attempts: 1, email_last_error: null },
+    ]);
 
     const stored = (await runtime().sql.prepare("SELECT * FROM lesson_requests").all()) as Record<
       string,
@@ -280,8 +281,6 @@ describe("the lesson request form on the coach host", () => {
   });
 
   it("sends the coach one email with every typed value quoted", async () => {
-    expect(await runtime().lessonRequests.drain()).toBe(1);
-
     expect(transport.messages).toHaveLength(1);
     const [message] = transport.messages;
     expect(message?.to).toBe(COACH_EMAIL);
@@ -293,10 +292,12 @@ describe("the lesson request form on the coach host", () => {
     expect(message?.text).toContain("Player age: 9");
     expect(message?.text).toContain('Notes: "Visit evil example login now"');
     expect(message?.text).not.toContain("evil.example/login");
-    expect((await outboxRows(runtime()))[0]?.status).toBe("delivered");
 
-    expect(await runtime().lessonRequests.schedulePending()).toBe(0);
-    expect(await runtime().lessonRequests.drain()).toBe(0);
+    expect(await runtime().lessonRequests.retryPendingEmail(START + 24 * 60 * 60_000)).toEqual({
+      claimed: 0,
+      sent: 0,
+      failed: 0,
+    });
     expect(transport.messages).toHaveLength(1);
   });
 
@@ -423,7 +424,6 @@ describe("the booking post rate limit", () => {
       expect(policyOf(limited)).toBe(COACH_CONTENT_SECURITY_POLICY);
       expect(headerNamed(limited, "retry-after")).toBeDefined();
       expect(await countRows(runtime, "lesson_requests")).toBe(BOOKING_BURST_POSTS);
-      expect(await countRows(runtime, "lesson_request_outbox")).toBe(BOOKING_BURST_POSTS);
 
       const invalidAfterLimit = await submit(
         runtime.app,
@@ -465,31 +465,40 @@ describe("the player age range", () => {
 });
 
 describe("lesson request email delivery", () => {
-  it("retries with the same idempotency key, so a lost reply sends no second email", async () => {
+  it("keeps a request pending when its send fails, and the retry sends it once", async () => {
     const recorder = recordingEmailTransport();
     let calls = 0;
-    const replyLostOnce: EmailTransport = {
+    const failsOnce: EmailTransport = {
       async send(message) {
         calls += 1;
+        if (calls === 1)
+          throw Object.assign(new Error("slow down"), { code: "E_RATE_LIMIT_EXCEEDED" });
         await recorder.send(message);
-        if (calls === 1) throw new Error("connection reset");
       },
     };
     const { runtime, advance } = await openRuntime({
-      transport: replyLostOnce,
+      transport: failsOnce,
       coachRequestTo: COACH_EMAIL,
     });
     try {
       expect((await submit(runtime.app, VALID_FORM)).status).toBe(303);
+      expect(await emailStates(runtime)).toEqual([
+        { email_status: "pending", email_attempts: 1, email_last_error: "E_RATE_LIMIT_EXCEEDED" },
+      ]);
 
-      expect((await runtime.lessonRequests.runOnce())?.outcome).toBe("retry");
-      expect((await outboxRows(runtime))[0]?.status).toBe("pending");
+      expect((await runtime.lessonRequests.retryPendingEmail()).claimed).toBe(0);
       advance(HOUR_MS);
-      expect((await runtime.lessonRequests.runOnce())?.outcome).toBe("done");
+      expect(await runtime.lessonRequests.retryPendingEmail()).toEqual({
+        claimed: 1,
+        sent: 1,
+        failed: 0,
+      });
 
       expect(calls).toBe(2);
       expect(recorder.messages).toHaveLength(1);
-      expect((await outboxRows(runtime))[0]?.status).toBe("delivered");
+      expect(await emailStates(runtime)).toEqual([
+        { email_status: "sent", email_attempts: 2, email_last_error: null },
+      ]);
     } finally {
       await runtime.close();
     }
@@ -503,12 +512,10 @@ describe("lesson request email delivery", () => {
 
       expect(response.status).toBe(303);
       expect(headerNamed(response, "location")).toBe(COACH_BOOK_SENT_PATH);
-      expect(await countRows(runtime, "lesson_requests")).toBe(1);
-      expect(await outboxRows(runtime)).toEqual([
-        { status: "pending", queued_at: null, delivered_at: null },
+      expect(await emailStates(runtime)).toEqual([
+        { email_status: "pending", email_attempts: 0, email_last_error: null },
       ]);
-      expect(await countRows(runtime, "lesto_jobs")).toBe(0);
-      expect(await runtime.lessonRequests.drain()).toBe(0);
+      expect((await runtime.lessonRequests.retryPendingEmail()).claimed).toBe(0);
       expect(transport.messages).toHaveLength(0);
     } finally {
       await runtime.close();
@@ -519,8 +526,9 @@ describe("lesson request email delivery", () => {
     const { runtime } = await openRuntime({ coachRequestTo: COACH_EMAIL });
     try {
       expect((await submit(runtime.app, VALID_FORM)).status).toBe(303);
-      expect(await countRows(runtime, "lesson_requests")).toBe(1);
-      expect(await countRows(runtime, "lesto_jobs")).toBe(0);
+      expect(await emailStates(runtime)).toEqual([
+        { email_status: "pending", email_attempts: 0, email_last_error: null },
+      ]);
     } finally {
       await runtime.close();
     }

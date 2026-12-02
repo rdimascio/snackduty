@@ -24,7 +24,7 @@ const [
     }),
   ),
   import("../app/lib/server/identity"),
-  import("../app/lib/server/invitation-outbox"),
+  import("../app/lib/server/invitation-sends"),
 ]);
 if (interference === undefined) throw new Error("The batch interference wrapper is not installed.");
 const between = interference;
@@ -32,14 +32,14 @@ const between = interference;
 const app = await createApp(config);
 
 const ADULT_ID = DEV_PERSONAS["second-adult"].personId;
-const DELIVERY_BATCH = "invitation_delivery_outbox";
+const DELIVERY_BATCH = "invitation_sends";
 const ACCEPT_BATCH = "accept_attempt_id";
 const REVOKE_BATCH = 'UPDATE "invitations"';
 
 async function clearState() {
   between.reset();
   await config.db.exec(
-    "DELETE FROM verified_identity_emails; DELETE FROM provider_identity_links; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
+    "DELETE FROM verified_identity_emails; DELETE FROM provider_identity_links; DELETE FROM invitation_sends; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
   devInviteDelivery.deliveries.splice(0);
 }
@@ -142,8 +142,8 @@ function invitationsLabelled(label: string) {
   return rows("SELECT id FROM invitations WHERE invitee_label = ?", [label]);
 }
 
-function outboxRowsFor(invitationId: string) {
-  return rows("SELECT id FROM invitation_delivery_outbox WHERE invitation_id = ?", [invitationId]);
+function sendRowsFor(invitationId: string) {
+  return rows("SELECT id FROM invitation_sends WHERE invitation_id = ?", [invitationId]);
 }
 
 function invitationState(invitationId: string) {
@@ -213,7 +213,7 @@ describe("invitation create batch", () => {
         body: TEAM_NOT_FOUND,
       });
       expect(await invitationsLabelled("Archived")).toEqual([]);
-      expect(await rows("SELECT id FROM invitation_delivery_outbox")).toEqual([]);
+      expect(await rows("SELECT id FROM invitation_sends")).toEqual([]);
       expect(devInviteDelivery.deliveries).toHaveLength(sent);
     } finally {
       await restoreSnackday(config.db);
@@ -259,7 +259,7 @@ describe("invitation resend batch", () => {
       body: TEAM_NOT_FOUND,
     });
     expect(await invitationState(invitationId)).toEqual(before);
-    expect(await outboxRowsFor(invitationId)).toHaveLength(1);
+    expect(await sendRowsFor(invitationId)).toHaveLength(1);
     expect(devInviteDelivery.deliveries).toHaveLength(sent);
   });
 
@@ -284,7 +284,7 @@ describe("invitation resend batch", () => {
         body: TEAM_NOT_FOUND,
       });
       expect(await invitationState(invitation.id)).toEqual(before);
-      expect(await outboxRowsFor(invitation.id)).toHaveLength(1);
+      expect(await sendRowsFor(invitation.id)).toHaveLength(1);
       expect(devInviteDelivery.deliveries).toHaveLength(sent);
     } finally {
       await restoreSnackday(config.db);
@@ -312,7 +312,7 @@ describe("invitation resend batch", () => {
       status: "revoked",
       token_hash: await hashBearerToken(invitation.token),
     });
-    expect(await outboxRowsFor(invitation.id)).toHaveLength(1);
+    expect(await sendRowsFor(invitation.id)).toHaveLength(1);
     expect(devInviteDelivery.deliveries).toHaveLength(sent);
   });
 });
@@ -726,16 +726,9 @@ describe("invitation create batch, review cases", () => {
       for (let send = 1; send < INVITATION_SENDS_PER_TEAM_PER_WINDOW; send += 1) {
         await sql
           .prepare(
-            "INSERT INTO invitation_delivery_outbox (id, invitation_id, delivery_key, token_hash, encrypted_payload, status, created_at, updated_at, queued_by_person_id) VALUES (?, ?, ?, 'filler', 'filler', 'cancelled', ?, ?, ?)",
+            "INSERT INTO invitation_sends (id, invitation_id, queued_by_person_id, created_at) VALUES (?, ?, ?, ?)",
           )
-          .run([
-            `invitation_delivery_filler_${send}`,
-            first.id,
-            `filler:${send}`,
-            nowIso,
-            nowIso,
-            DEV_PERSONAS.default.personId,
-          ]);
+          .run([`invitation_send_filler_${send}`, first.id, DEV_PERSONAS.default.personId, nowIso]);
       }
     });
     const response = await invite(fixture, fixture.ownerCookie, { inviteeLabel: "Over budget" });

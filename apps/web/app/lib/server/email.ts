@@ -1,33 +1,28 @@
 /**
- * The email PORT shared by invitation delivery and email sign-in links. A
- * transport sends one plain-text message; it never logs the message, because
- * the body carries a live bearer link.
+ * The email PORT shared by invitation delivery, email sign-in links and coach
+ * lesson requests. A transport sends one plain-text message; it never logs the
+ * message, because the body can carry a live bearer link.
  */
 
-import { PERMANENT_FAILURE } from "@lesto/queue";
+/** Recipients the Cloudflare `send_email` binding accepts in one message. */
+export const MAX_RECIPIENTS_PER_EMAIL = 50;
 
 export interface EmailMessage {
-  readonly to: string;
+  /** One address, or every address of one person, sent as one message. */
+  readonly to: string | readonly string[];
   readonly subject: string;
   readonly text: string;
   /** The provider's Reply-To header. */
   readonly replyTo?: string;
-  /** Forwarded to the provider so a retried send never delivers twice. */
-  readonly idempotencyKey: string;
 }
 
 export interface EmailTransport {
   send(message: EmailMessage): Promise<void>;
 }
 
-/**
- * A provider rejection that no retry can fix (bad address, bad request). It
- * carries the `@lesto/queue` permanent-failure flag, so an outbox job that
- * throws it retires at once instead of burning its remaining attempts.
- */
+/** A send no retry can fix inside this message (bad address, no verified recipient). */
 export class PermanentEmailError extends Error {
   readonly code = "EMAIL_PERMANENT_FAILURE";
-  readonly [PERMANENT_FAILURE] = true as const;
 }
 
 export interface RecordingEmailTransport extends EmailTransport {
@@ -35,16 +30,13 @@ export interface RecordingEmailTransport extends EmailTransport {
   readonly messages: readonly EmailMessage[];
 }
 
-/** Records messages in memory and honors idempotency keys like a real provider. */
+/** Records every message in memory, like a provider with no duplicate check. */
 export function recordingEmailTransport(): RecordingEmailTransport {
   const messages: EmailMessage[] = [];
-  const sentKeys = new Set<string>();
 
   return {
     messages,
     send(message) {
-      if (sentKeys.has(message.idempotencyKey)) return Promise.resolve();
-      sentKeys.add(message.idempotencyKey);
       messages.push(message);
       return Promise.resolve();
     },

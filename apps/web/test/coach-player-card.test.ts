@@ -14,7 +14,7 @@ import { DEV_SKILL_EVENTS_MAX_BATCH, registerDevSkillEventRoutes } from "../app/
 import { COACH_CARD_READ_PERMISSION } from "../app/lessons/lessons";
 import { createApplication } from "../app/lib/server/composition";
 import { identityServices } from "../app/lib/server/identity";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
 import { DEFAULT_GUARDIAN_PERMISSIONS, guardianRelationships } from "../app/lib/server/roster";
 import { checkPassedEventId, PLAYER_CARD_RULESET, playerIdFor } from "../app/skills/skill-events";
@@ -64,7 +64,7 @@ const app: App = await createApp({
 
 async function clearState() {
   await sql.exec(
-    "DELETE FROM skill_events; DELETE FROM lesson_answers; DELETE FROM lesto_jobs; DELETE FROM invitation_delivery_outbox; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
+    "DELETE FROM skill_events; DELETE FROM lesson_answers; DELETE FROM invitation_sends; DELETE FROM adult_memberships; DELETE FROM invitations; DELETE FROM guardian_relationships; DELETE FROM memberships; DELETE FROM participants; DELETE FROM seasons; DELETE FROM teams; DELETE FROM lesto_sessions; DELETE FROM lesto_rate_limits; DELETE FROM accounts; DELETE FROM people;",
   );
 }
 

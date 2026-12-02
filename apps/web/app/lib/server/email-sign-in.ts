@@ -246,7 +246,6 @@ export function createEmailSignIn(options: EmailSignInOptions): EmailSignInOpera
           to: input.email,
           subject: "Your Snackday sign-in link",
           text: emailSignInText(link),
-          idempotencyKey: `sign-in:${id}`,
         });
       } catch {
         return "unavailable";

@@ -16,7 +16,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createAppleIdentityVerifier } from "../app/lib/server/apple-identity";
 import { DEV_SESSION_COOKIE, VERIFIED_SESSION_TTL_MS } from "../app/lib/server/identity";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { INVITATION_TTL_MS } from "../app/lib/server/invitations";
 import { openRuntimeApplication } from "../runtime";
 import type { RuntimeApplication, RuntimeConfiguration } from "../runtime";
@@ -216,17 +216,15 @@ async function expectPersistedDeliveries(
   invitationId: string,
   count: number,
 ): Promise<void> {
-  const rows = await runtime.sql
-    .prepare("SELECT status, delivered_at FROM invitation_delivery_outbox WHERE invitation_id = ?")
+  const sends = await runtime.sql
+    .prepare("SELECT id FROM invitation_sends WHERE invitation_id = ?")
     .all([invitationId]);
-  expect(rows).toHaveLength(count);
-  expect(rows).toEqual(
-    expect.arrayContaining(
-      Array.from({ length: count }, () =>
-        expect.objectContaining({ status: "delivered", delivered_at: expect.any(String) }),
-      ),
-    ),
-  );
+  expect(sends).toHaveLength(count);
+  expect(
+    await runtime.sql
+      .prepare("SELECT email_status, email_payload FROM invitations WHERE id = ?")
+      .get([invitationId]),
+  ).toEqual({ email_status: "sent", email_payload: null });
 }
 
 const ownerCoach: Adult = {

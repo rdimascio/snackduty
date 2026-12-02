@@ -1,5 +1,5 @@
 import type { SessionService as Sessions } from "./application-contracts";
-import { and, createTableSql, defineTable, dropTableSql, eq, gt, text } from "@lesto/db";
+import { and, createTableSql, defineTable, dropTableSql, eq, gt, integer, text } from "@lesto/db";
 import type { BatchQuery, Db } from "@lesto/db";
 import type { MigrationEntry } from "@lesto/migrate";
 import type { Context, Lesto } from "@lesto/web";
@@ -25,13 +25,15 @@ import { verifiedIdentityEmails, verifiedRecipientEmails } from "./authenticatio
 import { accounts, authenticatedAdult, people } from "./identity";
 import type { AdultIdentity } from "./identity";
 import type { InvitedRole, InviteDeliverer } from "./invite-delivery";
+import type { CurrentAfterResponse } from "./email-status";
 import {
+  cancelPendingEmail,
   INVITATION_SENDS_PER_PERSON_PER_WINDOW,
   INVITATION_SENDS_PER_TEAM_PER_WINDOW,
   invitationSendLimitReached,
   invitationSendWindowStart,
-} from "./invitation-outbox";
-import type { InvitationOutbox } from "./invitation-outbox";
+} from "./invitation-sends";
+import type { InvitationEmail } from "./invitation-sends";
 import {
   DEFAULT_GUARDIAN_PERMISSIONS,
   guardianRelationships,
@@ -105,6 +107,12 @@ export const invitations = defineTable("invitations", {
     () => guardianRelationships.id,
   ),
   acceptAttemptId: text("accept_attempt_id"),
+  emailStatus: text("email_status").notNull(),
+  emailAttempts: integer("email_attempts").notNull().default(0),
+  emailLastError: text("email_last_error"),
+  emailNextAttemptAt: text("email_next_attempt_at"),
+  /** The sealed delivery while its email is pending; cleared once it settles. */
+  emailPayload: text("email_payload"),
 });
 
 /** Each accept attempt writes its own id into the invitation it claims, so its batch can tell it won. */
@@ -445,7 +453,8 @@ async function recipientMatches(
 
 export interface InvitationRouteOptions {
   readonly clock?: () => number;
-  readonly outbox?: InvitationOutbox;
+  readonly email?: InvitationEmail;
+  readonly currentAfterResponse?: CurrentAfterResponse;
   readonly verifiedEmails?: (db: Db, personId: string) => Promise<readonly string[]>;
 }
 
@@ -510,11 +519,11 @@ function sendsWithinLimits(
   const windowStart = invitationSendWindowStart(nowMs);
   return [
     {
-      sql: "(SELECT COUNT(*) FROM invitation_delivery_outbox INNER JOIN invitations ON invitation_delivery_outbox.invitation_id = invitations.id WHERE invitation_delivery_outbox.created_at > ? AND invitations.team_id = ?) <= ?",
+      sql: "(SELECT COUNT(*) FROM invitation_sends INNER JOIN invitations ON invitation_sends.invitation_id = invitations.id WHERE invitation_sends.created_at > ? AND invitations.team_id = ?) <= ?",
       params: [windowStart, scope.teamId, INVITATION_SENDS_PER_TEAM_PER_WINDOW],
     },
     {
-      sql: "(SELECT COUNT(*) FROM invitation_delivery_outbox WHERE invitation_delivery_outbox.created_at > ? AND invitation_delivery_outbox.queued_by_person_id = ?) <= ?",
+      sql: "(SELECT COUNT(*) FROM invitation_sends WHERE invitation_sends.created_at > ? AND invitation_sends.queued_by_person_id = ?) <= ?",
       params: [windowStart, scope.personId, INVITATION_SENDS_PER_PERSON_PER_WINDOW],
     },
   ];
@@ -587,7 +596,7 @@ async function withGuardedRetry<T>(
 
 interface DeliveryRequest {
   readonly db: Db;
-  readonly outbox: InvitationOutbox;
+  readonly email: InvitationEmail;
   readonly identity: AdultIdentity;
   readonly scope: TeamScope;
   readonly token: string;
@@ -672,7 +681,7 @@ async function writeInvitationCreate(request: DeliveryRequest, input: CreateInpu
     replacesGuardianRelationshipId: input.replacesGuardianRelationshipId ?? null,
     acceptAttemptId: null,
   };
-  const sealed = await request.outbox.sealDelivery(db, {
+  const intent = {
     invitationId: row.id,
     tokenHash: request.tokenHash,
     delivery: deliveryFor(
@@ -684,7 +693,8 @@ async function writeInvitationCreate(request: DeliveryRequest, input: CreateInpu
       request.linkOrigin,
     ),
     queuedByPersonId: identity.person.id,
-  });
+  };
+  const emailColumns = await request.email.seal(intent);
   const state: SqlGuard[] = [
     noOtherLivePendingLabel(row, nowIso),
     ...sendsWithinLimits(sender, now.getTime()),
@@ -702,8 +712,8 @@ async function writeInvitationCreate(request: DeliveryRequest, input: CreateInpu
   try {
     await runGuardedBatch(db, proofGuard(access.proof, state), [
       lockTeamInvitations(db, scope),
-      db.insert(invitations).values(row),
-      sealed,
+      db.insert(invitations).values({ ...row, ...emailColumns }),
+      request.email.recordSend(db, intent),
     ]);
   } catch (error) {
     if (error instanceof EvidenceChangedError) return STATE_CHANGED;
@@ -721,8 +731,8 @@ async function createInvitation(
 ) {
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
-  const outbox = options.outbox;
-  if (outbox === undefined) {
+  const email = options.email;
+  if (email === undefined) {
     return c.json(invitationDeliveryUnavailable, 503);
   }
 
@@ -733,7 +743,7 @@ async function createInvitation(
   const linkOrigin = await organizationLinkOrigin(db, scope.organizationId);
   const request: DeliveryRequest = {
     db,
-    outbox,
+    email,
     identity,
     scope,
     token,
@@ -750,13 +760,11 @@ async function createInvitation(
   if (outcome === "invalid-recipient" || outcome === "invalid-replacement") {
     return c.json(invitationRecipientInvalid, 422);
   }
-  await outbox.requestSchedule();
-  if (deliverer.environment === "development") {
-    await outbox.drain();
-  }
-
   // Delivery happens AFTER the batch commits, so a rolled-back invitation can
   // never have leaked a live link.
+  await email.sendAfterCommit(outcome.row.id, {
+    afterResponse: options.currentAfterResponse?.(),
+  });
   const link = deliverer.environment === "development" ? inviteUrlFor(token) : undefined;
 
   return c.json(
@@ -839,7 +847,7 @@ async function writeInvitationResend(
       : { replacesGuardianRelationshipId: requestedReplacement }),
   };
   const rotated: InvitationRow = { ...row, ...rotation };
-  const sealed = await request.outbox.sealDelivery(db, {
+  const intent = {
     invitationId: rotated.id,
     tokenHash: request.tokenHash,
     delivery: deliveryFor(
@@ -851,7 +859,8 @@ async function writeInvitationResend(
       request.linkOrigin,
     ),
     queuedByPersonId: identity.person.id,
-  });
+  };
+  const emailColumns = await request.email.seal(intent);
   const state: SqlGuard[] = [
     invitationHolds(rotated.id, { status: PENDING, tokenHash: request.tokenHash }),
     ...sendsWithinLimits(sender, nowMs),
@@ -868,7 +877,7 @@ async function writeInvitationResend(
       lockTeamInvitations(db, scope),
       db
         .update(invitations)
-        .set(rotation)
+        .set({ ...rotation, ...emailColumns })
         .where(
           and(
             eq(invitations.id, row.id),
@@ -876,7 +885,7 @@ async function writeInvitationResend(
             eq(invitations.tokenHash, row.tokenHash),
           ),
         ),
-      sealed,
+      request.email.recordSend(db, intent),
     ]);
   } catch (error) {
     if (error instanceof EvidenceChangedError) return STATE_CHANGED;
@@ -894,8 +903,8 @@ async function resendInvitation(
 ) {
   const identity = await authenticatedAdult(db, sessions, c.header("cookie"));
   if (identity === undefined) return c.json(unauthorized, 401);
-  const outbox = options.outbox;
-  if (outbox === undefined) {
+  const email = options.email;
+  if (email === undefined) {
     return c.json(invitationDeliveryUnavailable, 503);
   }
   const parsedInput = resendInvitationInputSchema.safeParse(c.req.body ?? {});
@@ -907,7 +916,7 @@ async function resendInvitation(
   const linkOrigin = await organizationLinkOrigin(db, scope.organizationId);
   const request: DeliveryRequest = {
     db,
-    outbox,
+    email,
     identity,
     scope,
     token,
@@ -924,10 +933,9 @@ async function resendInvitation(
   if (outcome === "not-pending") return c.json(invitationNotPending, 409);
   if (outcome === "limit") return c.json(invitationLimitReached, 429);
   if (outcome === "invalid-recipient") return c.json(invitationRecipientInvalid, 422);
-  await outbox.requestSchedule();
-  if (deliverer.environment === "development") {
-    await outbox.drain();
-  }
+  await email.sendAfterCommit(outcome.row.id, {
+    afterResponse: options.currentAfterResponse?.(),
+  });
 
   const link = deliverer.environment === "development" ? inviteUrlFor(token) : undefined;
 
@@ -973,6 +981,7 @@ async function writeInvitationRevoke(
           .update(invitations)
           .set({ status: REVOKED, updatedAt: nowIso })
           .where(and(eq(invitations.id, row.id), eq(invitations.status, PENDING))),
+        cancelPendingEmail(db, row.id),
       ],
     );
   } catch (error) {
@@ -1395,6 +1404,7 @@ async function writeInvitationAccept(request: AcceptRequest) {
           ),
         ),
       abortUnless(invitationHolds(row.id, { status: ACCEPTED, acceptAttemptId: attemptId })),
+      cancelPendingEmail(db, row.id),
       abortUnless(recipientPinned),
       ...membershipWrites,
       ...guardian.writes,

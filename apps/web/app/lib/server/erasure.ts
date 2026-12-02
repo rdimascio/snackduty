@@ -21,6 +21,7 @@ import {
   revokeAllAccountSessions,
 } from "./identity";
 import type { AdultIdentity } from "./identity";
+import { EMAIL_CANCELLED, EMAIL_PENDING } from "./email-status";
 import { invitations } from "./invitations";
 import { lessonAnswers } from "../../lessons/lessons";
 import { sameDisplayName } from "./people-identity";
@@ -145,7 +146,7 @@ const CHILD_ERASE_TABLES = [
   "skill_events",
   "lesson_answers",
   "event_attendance",
-  "invitation_delivery_outbox",
+  "invitation_sends",
   "invitations",
   "memberships",
   "guardian_relationships",
@@ -154,7 +155,6 @@ const CHILD_ERASE_TABLES = [
 ];
 
 const ACCOUNT_ERASE_TABLES = [
-  "invitation_delivery_outbox",
   "invitations",
   "email_sign_in_links",
   "verified_identity_emails",
@@ -359,7 +359,7 @@ function participantErasure(
     db.delete(lessonAnswers).where(eq(lessonAnswers.participantId, participant.id)),
     db.delete(eventAttendance).where(eq(eventAttendance.participantId, participant.id)),
     rawChanges(
-      "DELETE FROM invitation_delivery_outbox WHERE invitation_id IN (SELECT invitations.id FROM invitations WHERE invitations.participant_id = ?)",
+      "DELETE FROM invitation_sends WHERE invitation_id IN (SELECT invitations.id FROM invitations WHERE invitations.participant_id = ?)",
       [participant.id],
     ),
     db.delete(invitations).where(eq(invitations.participantId, participant.id)),
@@ -674,8 +674,8 @@ function accountErasure(
     ...addressChunks.map((chunk) => {
       const addressed = addressedToSql(personId, chunk);
       return rawChanges(
-        `DELETE FROM invitation_delivery_outbox WHERE invitation_id IN (SELECT invitations.id FROM invitations WHERE ${addressed.sql})`,
-        addressed.params,
+        `UPDATE invitations SET email_status = CASE WHEN email_status = ? THEN ? ELSE email_status END, email_payload = NULL, email_next_attempt_at = NULL WHERE invitations.created_by_person_id = ? OR ${addressed.sql}`,
+        [EMAIL_PENDING, EMAIL_CANCELLED, personId, ...addressed.params],
       );
     }),
     ...addressChunks.map((chunk) =>

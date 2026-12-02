@@ -17,7 +17,8 @@ import { errorChain } from "../app/lib/server/error-chain";
 import { accounts, people, VERIFIED_SESSION_COOKIE } from "../app/lib/server/identity";
 import { createOrganizations, SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { createCoordinationOperations } from "../app/lib/server/coordination-operations";
-import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-outbox";
+import type { EmailTransport } from "../app/lib/server/email";
+import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import type { InviteDelivery, InviteDeliverer } from "../app/lib/server/invite-delivery";
 import { TenantCache, resolveTenant } from "../app/tenant/tenant";
 import { openRuntimeApplication, runtimeConfiguration } from "../runtime";
@@ -53,6 +54,7 @@ function errorCode(pending: Promise<unknown>): Promise<unknown> {
 async function boot(
   runtimeClock: () => number = clock,
   extraEnvironment: Readonly<Record<string, string>> = {},
+  emailTransport?: EmailTransport,
 ) {
   if (!databaseUrl) throw new Error("Run bash scripts/runtime/postgres-integration.sh");
   const runtime = await openRuntimeApplication(
@@ -69,6 +71,7 @@ async function boot(
       clock: runtimeClock,
       inviteDelivery: delivery,
       invitationCipher: aesGcmInvitationPayloadCipher(new Uint8Array(32).fill(7)),
+      ...(emailTransport === undefined ? {} : { emailTransport }),
     },
   );
   opened.push(runtime);
@@ -233,9 +236,12 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
     });
     expect(invited.status).toBe(201);
     const { invitation } = z.object({ invitation: entity }).parse(JSON.parse(invited.body));
-    expect(deliveries).toHaveLength(0);
-    expect(await runtime.outbox?.drain()).toBe(1);
     expect(deliveries).toHaveLength(1);
+    expect(
+      await runtime.sql
+        .prepare("SELECT email_status, email_attempts, email_payload FROM invitations WHERE id = ?")
+        .get([invitation.id]),
+    ).toEqual({ email_status: "sent", email_attempts: 1, email_payload: null });
     const token = deliveries[0]?.inviteUrl.slice("/invite#".length);
     expect(token).toBeTruthy();
     const accept = (app: RuntimeApplication, cookie: string) =>
@@ -307,7 +313,6 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
         const response = await invite(runtime, `${action}-${acceptFirst}`);
         expect(response.status).toBe(201);
         const row = z.object({ invitation: entity }).parse(JSON.parse(response.body)).invitation;
-        await runtime.outbox?.drain();
         const link = deliveries.find((payload) => payload.invitationId === row.id)?.inviteUrl;
         expect(link).toBeTruthy();
         const accepting = () =>
@@ -416,7 +421,6 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
       });
       expect(response.status).toBe(201);
       const { invitation } = z.object({ invitation: entity }).parse(JSON.parse(response.body));
-      await runtime.outbox?.drain();
       const link = deliveries.find((payload) => payload.invitationId === invitation.id)?.inviteUrl;
       expect(link).toBeTruthy();
       return link?.slice("/invite#".length);
@@ -913,6 +917,44 @@ describe.skipIf(!databaseUrl)("real TLS PostgreSQL runtime", () => {
         .prepare("SELECT COUNT(*)::integer AS count FROM lesto_sessions WHERE user_id = ?")
         .get([accountRow.account_id]),
     ).toEqual({ count: 2 });
+  }, 30_000);
+
+  it("sends a pending lesson request once when two pools retry it at once", async () => {
+    const sent: string[] = [];
+    const counting: EmailTransport = {
+      send(message) {
+        sent.push([message.to].flat().join(","));
+        return Promise.resolve();
+      },
+    };
+    const coach = { SNACKDAY_COACH_REQUEST_TO: "coach@example.test" };
+    const runtime = await boot(clock, coach, counting);
+    const peer = await boot(clock, coach, counting);
+    const id = "lesson_request_pg_retry_race";
+    const createdAt = new Date(clock() - 60_000).toISOString();
+    await runtime.sql
+      .prepare(
+        "INSERT INTO lesson_requests (id, parent_name, parent_email, player_age, lesson_type, city, preferred_times, created_at, email_status, email_attempts, email_next_attempt_at) VALUES (?, 'Pat', 'pat@example.test', 9, 'private', 'Irvine', 'Evenings', ?, 'pending', 0, ?)",
+      )
+      .run([id, createdAt, createdAt]);
+
+    const reports = await race(
+      runtime,
+      id,
+      [
+        () => runtime.lessonRequests.retryPendingEmail(),
+        () => peer.lessonRequests.retryPendingEmail(),
+      ],
+      "UPDATE lesson_requests SET id = id WHERE id = ?",
+    );
+
+    expect(reports.map((report) => report.claimed).toSorted()).toEqual([0, 1]);
+    expect(sent).toEqual(["coach@example.test"]);
+    expect(
+      await runtime.sql
+        .prepare("SELECT email_status, email_attempts FROM lesson_requests WHERE id = ?")
+        .get([id]),
+    ).toEqual({ email_status: "sent", email_attempts: 1 });
   }, 30_000);
 
   it("puts every team in an organization, seeds the three organizations and enforces the constraints", async () => {

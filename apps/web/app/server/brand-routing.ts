@@ -17,9 +17,8 @@ import type { Brand } from "../brand/brand";
 import { COACH_ARTICLE_PATH, COACH_ARTICLES_PATH } from "../coach/articles";
 import type { CoachArticles } from "../coach/articles";
 import { readBookingForm } from "../coach/booking-form";
-import type { CoachBooking } from "../coach/booking-pages";
+import type { CoachBooking, CoachBookingServices } from "../coach/booking-pages";
 import { COACH_BOOK_PATH, COACH_BOOK_RETRY_PATH, COACH_BOOK_SENT_PATH } from "../coach/content";
-import type { LessonRequestOperations } from "../coach/lesson-requests";
 import {
   COACH_ROBOTS_PATH,
   COACH_SITEMAP_PATH,
@@ -147,7 +146,7 @@ function brandSite(home: PageDef<"/">): Lesto {
 async function submitLessonRequest(
   c: Context,
   site: Lesto,
-  requests: LessonRequestOperations,
+  booking: CoachBookingServices,
 ): Promise<AnyLestoResponse> {
   const submission = readBookingForm(c.req.body);
   if (submission.kind === "invalid") {
@@ -158,7 +157,11 @@ async function submitLessonRequest(
       }),
     );
   }
-  if (submission.kind === "valid") await requests.record(submission.request);
+  if (submission.kind === "valid") {
+    await booking.requests.record(submission.request, {
+      afterResponse: booking.currentAfterResponse?.(),
+    });
+  }
   return withPrivateNoStore(c.redirect(COACH_BOOK_SENT_PATH, SEE_OTHER));
 }
 
@@ -186,9 +189,7 @@ function coachSite(
     .page(COACH_BOOK_PATH, booking.pages.book)
     .page(COACH_BOOK_SENT_PATH, booking.pages.bookSent)
     .page(COACH_BOOK_RETRY_PATH, booking.pages.bookRetry)
-    .post(COACH_BOOK_PATH, booking.postLimit, (c) =>
-      submitLessonRequest(c, site, booking.requests),
-    );
+    .post(COACH_BOOK_PATH, booking.postLimit, (c) => submitLessonRequest(c, site, booking));
 }
 
 const TENANT_RESOLVE_FAILED = JSON.stringify({ level: "error", event: "tenant.resolve_failed" });
