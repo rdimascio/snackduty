@@ -3,7 +3,7 @@ import { createApp } from "@lesto/kernel";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MAX_EMAIL_ATTEMPTS } from "../app/lib/server/email-status";
-import { eraseAccount } from "../app/lib/server/erasure";
+import { ACCOUNT_ERASE_CONFIRMATION } from "@snackday/domain";
 import { DEV_PERSONAS, ensureDevelopmentPersona } from "../app/lib/server/identity";
 import type { InviteDeliverer, InviteDelivery } from "../app/lib/server/invite-delivery";
 
@@ -129,6 +129,13 @@ async function pendingInvitation(owner: { cookie: string; teamId: string }): Pro
   failure = undefined;
   expect(await emailState(id)).toMatchObject({ email_status: "pending", email_attempts: 1 });
   return id;
+}
+
+async function eraseOtherAdult() {
+  return app.handle("POST", "/api/account/erase", {
+    headers: { ...sameOrigin, cookie: await signIn("second-adult") },
+    body: { confirm: ACCOUNT_ERASE_CONFIRMATION },
+  });
 }
 
 function action(owner: { cookie: string; teamId: string }, id: string, verb: "resend" | "revoke") {
@@ -387,13 +394,8 @@ describe("invitation email on the invitation row", () => {
       .prepare("UPDATE invitations SET created_by_person_id = ? WHERE id = ?")
       .run([OTHER_ADULT.personId, id]);
 
-    const outcome = await eraseAccount(
-      services.db,
-      { accountId: OTHER_ADULT.accountId, personId: OTHER_ADULT.personId },
-      new Date(now).toISOString(),
-    );
+    expect((await eraseOtherAdult()).status).toBe(200);
 
-    expect(outcome).toEqual({ status: "erased" });
     expect(await emailState(id)).toMatchObject(SETTLED_WITHOUT_SEND);
   });
 
@@ -407,11 +409,7 @@ describe("invitation email on the invitation row", () => {
       )
       .run([OTHER_ADULT.personId, id]);
 
-    await eraseAccount(
-      services.db,
-      { accountId: OTHER_ADULT.accountId, personId: OTHER_ADULT.personId },
-      new Date(now).toISOString(),
-    );
+    expect((await eraseOtherAdult()).status).toBe(200);
 
     expect(await emailState(id)).toMatchObject(SETTLED_WITHOUT_SEND);
   });
