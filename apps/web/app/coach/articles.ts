@@ -15,8 +15,6 @@ export const COACH_ARTICLE_PREFIX = `${COACH_ARTICLES_PATH}/`;
 
 const ARTICLE_EXTENSION = ".md";
 
-const DEFAULT_ARTICLE_DIRECTORY = new URL("./articles/", import.meta.url);
-
 const DEVELOPMENT_MODE = "development";
 
 const FRONTMATTER = /^---\n([^]*?)\n---\n([^]*)$/u;
@@ -133,8 +131,9 @@ export class CoachArticleLibrary {
   }
 }
 
+/** Resolved per call: a Worker module has no `import.meta.url`, and it reads the bundled articles instead. */
 export function readCoachArticleFiles(
-  directory: URL = DEFAULT_ARTICLE_DIRECTORY,
+  directory: URL = new URL("./articles/", import.meta.url),
 ): readonly CoachArticleFile[] {
   return readdirSync(directory)
     .filter((name) => name.endsWith(ARTICLE_EXTENSION))

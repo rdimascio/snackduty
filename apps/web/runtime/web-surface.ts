@@ -4,23 +4,21 @@ import { fileURLToPath } from "node:url";
 import type { App } from "@lesto/kernel";
 import { scanRoutes } from "@lesto/router";
 import { contentTypeOf, nodeStaticReader, staticCacheControl } from "@lesto/runtime";
-import { applyFileRoutes, loadFileRoutes } from "@lesto/web";
+import { loadFileRoutes } from "@lesto/web";
 import type { Lesto, PageDef } from "@lesto/web";
 
-import { loadCoachArticles } from "../app/coach/articles";
-import type { ArticleVisibility, CoachArticlePagesModule } from "../app/coach/articles";
+import type { CoachArticlePagesModule } from "../app/coach/articles";
 import type { CoachBookingPagesModule, CoachBookingServices } from "../app/coach/booking-pages";
 
-import { routeBrands, withBrandSecurity } from "../app/server/brand-routing";
+import { withBrandSecurity } from "../app/server/brand-routing";
 import type { TenantResolver } from "../app/tenant/tenant";
+import { registerSurfacePages } from "./surface-pages";
 
 const webRoot = fileURLToPath(new URL("../", import.meta.url));
 
 interface BallplayerHomeModule {
   readonly ballplayerHome: PageDef<"/">;
 }
-
-const REMOTE_ARTICLE_VISIBILITY: ArticleVisibility = "published-only";
 
 interface CoachHomeModule {
   readonly coachHome: PageDef<"/">;
@@ -45,7 +43,6 @@ export async function registerRuntimePages(
     files,
     (kind, segments) => import(join(directory, ...segments, kind)),
   );
-  applyFileRoutes(app, files, modules);
   const ballplayerHomePage: BallplayerHomeModule = await import(
     join(webRoot, "app/ballplayer/home-page.tsx")
   );
@@ -56,20 +53,17 @@ export async function registerRuntimePages(
   const coachArticlePage: CoachArticlePagesModule = await import(
     join(webRoot, "app/coach/article-pages.tsx")
   );
-  const articleLibrary = loadCoachArticles(REMOTE_ARTICLE_VISIBILITY);
-  routeBrands(
+  registerSurfacePages(
     app,
     {
+      routeFiles: files,
+      routeModules: modules,
       ballplayerHome: ballplayerHomePage.ballplayerHome,
       coachHome: coachHomePage.coachHome,
-      coachArticles: {
-        library: articleLibrary,
-        pages: coachArticlePage.coachArticlePages(articleLibrary),
-      },
+      coachBookingPages: coachBookPage.coachBookingPages,
+      coachArticlePages: coachArticlePage.coachArticlePages,
     },
-    coachBooking === undefined
-      ? undefined
-      : { ...coachBooking, pages: coachBookPage.coachBookingPages },
+    coachBooking,
     tenants,
   );
 }

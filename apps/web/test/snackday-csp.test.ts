@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { AssetFetcher } from "@lesto/cloudflare";
 import { createApp } from "@lesto/kernel";
 import type { App } from "@lesto/kernel";
 import type { AnyLestoResponse, HandleOptions } from "@lesto/web";
@@ -17,7 +18,8 @@ import {
 import { openRuntimeApplication } from "../runtime";
 import type { RuntimeApplication } from "../runtime";
 import { registerRuntimePages, withBrandPolicy, withRuntimeAssets } from "../runtime/web-surface";
-import worker from "../worker";
+import { openEdgeFixture } from "./support/edge-worker";
+import type { EdgeFixture } from "./support/edge-worker";
 
 const SNACKDAY_POLICY =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https://media.dimasciobaseball.com; font-src 'self'; connect-src 'self'; media-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -49,6 +51,9 @@ const SNACKDAY_ORIGIN_ALLOWANCE: Readonly<Record<string, readonly string[]>> = {
 const SNACKDAY_HOST = "staging.snackduty.test";
 
 const BALLPLAYER_HOST = "ballplayer.co";
+
+/** The Worker answers only hosts with an active hostname row. */
+const EDGE_SNACKDAY_HOST = "snackday.app";
 
 const LESTO_LAYOUT_WRAPPER = /^<div data-lesto-layout="\d+" style="display:contents">$/u;
 
@@ -379,10 +384,6 @@ describe("the inline style allowance", () => {
 });
 
 describe("Snackday at the edge (worker.ts)", () => {
-  const executionContext = { waitUntil: () => undefined };
-
-  const missingAssets = { fetch: () => Promise.resolve(new Response("", { status: 404 })) };
-
   const stylesheetAssets = {
     fetch: (request: Request) =>
       Promise.resolve(
@@ -392,19 +393,30 @@ describe("Snackday at the edge (worker.ts)", () => {
       ),
   };
 
-  function edgeRequest(host: string, path: string): Request {
-    return new Request(`https://${host}${path}`, { headers: { host } });
+  const policyCarryingAssets = {
+    fetch: () =>
+      Promise.resolve(
+        new Response("body{}", { headers: { "content-security-policy": "default-src *" } }),
+      ),
+  };
+
+  const fixtures: EdgeFixture[] = [];
+
+  async function edgeWith(assets?: AssetFetcher): Promise<EdgeFixture> {
+    const fixture = await openEdgeFixture(assets === undefined ? {} : { assets });
+    fixtures.push(fixture);
+    return fixture;
   }
 
+  afterAll(() => {
+    for (const fixture of fixtures) fixture.close();
+  });
+
   it.each([
-    [SNACKDAY_HOST, SNACKDAY_POLICY],
+    [EDGE_SNACKDAY_HOST, SNACKDAY_POLICY],
     [BALLPLAYER_HOST, BALLPLAYER_POLICY],
   ])("puts the %s policy on the / page", async (host, policy) => {
-    const response = await worker.fetch(
-      edgeRequest(host, "/"),
-      { ASSETS: missingAssets },
-      executionContext,
-    );
+    const response = await (await edgeWith()).fetch(host, "/");
 
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toContain("text/html");
@@ -412,14 +424,10 @@ describe("Snackday at the edge (worker.ts)", () => {
   });
 
   it.each([
-    [SNACKDAY_HOST, SNACKDAY_POLICY],
+    [EDGE_SNACKDAY_HOST, SNACKDAY_POLICY],
     [BALLPLAYER_HOST, BALLPLAYER_POLICY],
   ])("puts the %s policy on a static asset", async (host, policy) => {
-    const response = await worker.fetch(
-      edgeRequest(host, "/styles.css"),
-      { ASSETS: stylesheetAssets },
-      executionContext,
-    );
+    const response = await (await edgeWith(stylesheetAssets)).fetch(host, "/styles.css");
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("body{color:red}");
@@ -428,19 +436,18 @@ describe("Snackday at the edge (worker.ts)", () => {
   });
 
   it("replaces a policy the asset already carries", async () => {
-    const assets = {
-      fetch: () =>
-        Promise.resolve(
-          new Response("body{}", { headers: { "content-security-policy": "default-src *" } }),
-        ),
-    };
-    const response = await worker.fetch(
-      edgeRequest(SNACKDAY_HOST, "/styles.css"),
-      { ASSETS: assets },
-      executionContext,
-    );
+    const response = await (
+      await edgeWith(policyCarryingAssets)
+    ).fetch(EDGE_SNACKDAY_HOST, "/styles.css");
 
     expect(response.headers.get("content-security-policy")).toBe(SNACKDAY_POLICY);
+  });
+
+  it("serves no asset to an unknown host", async () => {
+    const response = await (await edgeWith(stylesheetAssets)).fetch(SNACKDAY_HOST, "/styles.css");
+
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("Not Found");
   });
 });
 

@@ -49,28 +49,11 @@ see the banner in the dev output and the "Drive the app over MCP" section of
 
 ## Deploy to Cloudflare
 
-```sh
-lesto deploy --cloudflare
-```
-
-This prerenders the static site into `out/` and runs `wrangler deploy` —
-shipping the Worker (`worker.ts`) and its bound Static Assets in one atomic,
-Cloudflare-versioned step. `worker.ts` fronts the app through
-`@lesto/cloudflare`'s `toFetchHandler` + `withAssets`, serving the prerendered
-files first and the live app second.
-
-A Worker has no filesystem SQLite, so `worker.ts` builds a minimal edge twin
-of the home page (the hydrating island) rather than importing `lesto.app.ts`
-(which opens a local SQLite handle at module scope). To run the `/posts` data
-routes on the edge too, wire a Cloudflare D1 binding (see `wrangler.jsonc` and
-the `examples/estate` reference in the Lesto source) and build the full app over
-`@lesto/db`'s D1 adapter. Edit `wrangler.jsonc`'s `name` to pick your
-`*.workers.dev` subdomain, then:
-
-```sh
-wrangler login        # one-time, authenticates wrangler against your account
-lesto deploy --cloudflare
-```
+`worker.ts` runs the full app on Cloudflare (`edge/worker.ts`): D1 for data,
+the `ASSETS` binding for `client.js`, `styles.css` and fonts, the `send_email`
+binding for mail, rate-limit bindings, and a Cron Trigger that retries pending
+email. `DEPLOY.md` at the repo root lists the deploy steps in order, and
+`bun run worker:proof` proves the Worker locally on Miniflare first.
 
 ## Structure
 

@@ -18,6 +18,7 @@
     "dev:scenario": "bun scripts/dev-scenario.ts",
     "check:scenario": "bun scripts/dev-scenario.ts --check",
     "e2e": "bun scripts/e2e.ts",
+    "worker:proof": "bun run --cwd apps/web worker:proof",
     "runtime:serve": "bun apps/web/runtime/server.ts",
     "runtime:verify": "bun scripts/runtime/verify-local.ts",
     "runtime:storage": "bun scripts/runtime/storage.ts",

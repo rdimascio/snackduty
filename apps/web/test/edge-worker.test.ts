@@ -1,0 +1,248 @@
+import { afterAll, describe, expect, it } from "vitest";
+import { unstable_readConfig } from "wrangler";
+
+import { WorkerConfigurationError, workerConfiguration } from "../edge/config";
+import type { WorkerEnv } from "../edge/config";
+import { staleEdgeModules } from "../edge/manifest-source";
+import { RATE_LIMIT_PERIOD_SECONDS, RATE_LIMITED } from "../edge/rate-limit";
+import { MISSING_ASSETS, openEdgeFixture } from "./support/edge-worker";
+import type { EdgeFixture } from "./support/edge-worker";
+import { TEST_VARS } from "./support/worker-vars";
+
+const COACH_HOST = "dimasciobaseball.com";
+const CLIENT_IP = "203.0.113.9";
+const BOOKING_BURST = 5;
+
+const fixtures: EdgeFixture[] = [];
+
+async function edge(options: Parameters<typeof openEdgeFixture>[0] = {}): Promise<EdgeFixture> {
+  const fixture = await openEdgeFixture(options);
+  fixtures.push(fixture);
+  return fixture;
+}
+
+afterAll(() => {
+  for (const fixture of fixtures) fixture.close();
+});
+
+async function capturedErrors(run: () => Promise<unknown>): Promise<string[]> {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  try {
+    await run();
+  } finally {
+    console.error = original;
+  }
+  return lines;
+}
+
+function bookingForm(): RequestInit {
+  return {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      "sec-fetch-site": "same-origin",
+      "cf-connecting-ip": CLIENT_IP,
+    },
+    body: new URLSearchParams({
+      parentName: "Pat Parent",
+      parentEmail: "pat.parent@example.test",
+      phone: "",
+      playerAge: "9",
+      lessonType: "private",
+      city: "Irvine",
+      preferredTimes: "Weekday evenings",
+      notes: "",
+      website: "",
+    }).toString(),
+  };
+}
+
+describe("Worker configuration", () => {
+  const complete: WorkerEnv = {
+    DB: { prepare: () => ({}) as never, batch: () => Promise.resolve([]) },
+    ASSETS: MISSING_ASSETS,
+    EMAIL: { send: () => Promise.resolve({ messageId: "m" }) },
+    REQUEST_LIMITER: { limit: () => Promise.resolve({ success: true }) },
+    BOOKING_LIMITER: { limit: () => Promise.resolve({ success: true }) },
+    ...TEST_VARS,
+  };
+
+  it("reads every var and secret into one typed configuration", () => {
+    const configuration = workerConfiguration(complete);
+
+    expect(configuration.mode).toBe("production");
+    expect(configuration.publicBaseUrl.href).toBe("https://snackday.app/");
+    expect(configuration.emailFrom).toBe(TEST_VARS.SNACKDAY_EMAIL_FROM);
+    expect(configuration.coachRequestTo).toBe(TEST_VARS.SNACKDAY_COACH_REQUEST_TO);
+    expect(configuration.invitationKey.byteLength).toBe(32);
+    expect(configuration.upstreamCredentialPathLoggingSafe).toBe(false);
+  });
+
+  it("names every missing or invalid entry and never a value", () => {
+    const secret = "not-a-real-key";
+    const env = {
+      ...complete,
+      EMAIL: undefined,
+      SNACKDAY_EMAIL_FROM: undefined,
+      SNACKDAY_PUBLIC_BASE_URL: "http://snackday.app/",
+      SNACKDAY_INVITATION_OUTBOX_KEY: secret,
+    } as unknown as WorkerEnv;
+
+    let error: unknown;
+    try {
+      workerConfiguration(env);
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(WorkerConfigurationError);
+    expect((error as WorkerConfigurationError).names).toEqual([
+      "EMAIL",
+      "SNACKDAY_PUBLIC_BASE_URL",
+      "SNACKDAY_EMAIL_FROM",
+      "SNACKDAY_INVITATION_OUTBOX_KEY",
+    ]);
+    expect((error as Error).message).not.toContain(secret);
+  });
+
+  it("answers 503 and logs only the code and names when boot fails", async () => {
+    const fixture = await edge({ env: { SNACKDAY_INVITATION_OUTBOX_KEY: "short" } });
+    let status = 0;
+    const lines = await capturedErrors(async () => {
+      status = (await fixture.fetch("snackday.app", "/")).status;
+    });
+
+    expect(status).toBe(503);
+    expect(lines.map((line) => JSON.parse(line) as unknown)).toEqual([
+      {
+        level: "error",
+        event: "worker.boot_failed",
+        code: "WORKER_CONFIGURATION_INVALID",
+        names: ["SNACKDAY_INVITATION_OUTBOX_KEY"],
+      },
+    ]);
+  });
+});
+
+describe("the Worker front door", () => {
+  it("answers an unknown host 404 without asking the assets binding", async () => {
+    let assetReads = 0;
+    const fixture = await edge({
+      assets: {
+        fetch: () => {
+          assetReads += 1;
+          return Promise.resolve(new Response("asset"));
+        },
+      },
+    });
+
+    const response = await fixture.fetch("unknown-tenant.example.test", "/client.js");
+
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("Not Found");
+    expect(assetReads).toBe(0);
+  });
+
+  it("serves a pending hostname as unknown", async () => {
+    const fixture = await edge();
+    await fixture.sql
+      .prepare("UPDATE organization_hostnames SET status = 'pending' WHERE hostname = ?")
+      .run(["www.ballplayer.co"]);
+
+    expect((await fixture.fetch("www.ballplayer.co", "/")).status).toBe(404);
+    expect((await fixture.fetch("ballplayer.co", "/")).status).toBe(200);
+  });
+});
+
+describe("POST /book on the Worker", () => {
+  it("keys the booking limit on CF-Connecting-IP and answers today's 429 past the burst", async () => {
+    const fixture = await edge({ bookingLimit: BOOKING_BURST });
+    const statuses: number[] = [];
+    for (let attempt = 0; attempt <= BOOKING_BURST; attempt += 1) {
+      statuses.push((await fixture.fetch(COACH_HOST, "/book", bookingForm())).status);
+    }
+    const refused = await fixture.fetch(COACH_HOST, "/book", bookingForm());
+
+    expect(statuses).toEqual([303, 303, 303, 303, 303, 429]);
+    expect(refused.status).toBe(RATE_LIMITED.status);
+    expect(await refused.text()).toBe("Too Many Requests");
+    expect(refused.headers.get("retry-after")).toBe(String(RATE_LIMIT_PERIOD_SECONDS));
+    expect(fixture.bookingLimiter.keys()).toEqual([`coach-booking:${CLIENT_IP}`]);
+    const row = (await fixture.sql.prepare("SELECT COUNT(*) AS n FROM lesson_requests").get()) as {
+      n: number;
+    };
+    expect(row.n).toBe(BOOKING_BURST);
+  });
+
+  it("sends the email through ctx.waitUntil, and the Cron run retries a pending row", async () => {
+    const fixture = await edge();
+    const posted = await fixture.fetch(COACH_HOST, "/book", bookingForm());
+    expect(posted.status).toBe(303);
+    await fixture.settled();
+    expect(fixture.sent).toHaveLength(1);
+    expect(fixture.sent[0]).toEqual(
+      expect.objectContaining({
+        to: TEST_VARS.SNACKDAY_COACH_REQUEST_TO,
+        from: TEST_VARS.SNACKDAY_EMAIL_FROM,
+        replyTo: "pat.parent@example.test",
+      }),
+    );
+
+    await fixture.sql
+      .prepare(
+        "UPDATE lesson_requests SET email_status = 'pending', email_attempts = 0, email_next_attempt_at = ?",
+      )
+      .run([new Date(Date.now() - 60_000).toISOString()]);
+    const waiting: Promise<unknown>[] = [];
+    await fixture.worker.scheduled({ cron: "* * * * *", scheduledTime: Date.now() }, fixture.env, {
+      waitUntil: (work) => {
+        waiting.push(work);
+      },
+    });
+    await Promise.all(waiting);
+
+    expect(waiting).toHaveLength(1);
+    expect(fixture.sent).toHaveLength(2);
+    expect(await fixture.sql.prepare("SELECT email_status FROM lesson_requests").get()).toEqual({
+      email_status: "sent",
+    });
+  });
+});
+
+describe("wrangler.jsonc", () => {
+  const config = unstable_readConfig({
+    config: new URL("../wrangler.jsonc", import.meta.url).pathname,
+  });
+
+  it("declares every binding the Worker reads", () => {
+    expect(config.d1_databases.map((entry) => entry.binding)).toEqual(["DB"]);
+    expect(config.assets?.binding).toBe("ASSETS");
+    expect(config.assets?.run_worker_first).toBe(true);
+    expect(config.send_email.map((entry) => entry.name)).toEqual(["EMAIL"]);
+    expect(config.ratelimits.map((entry) => entry.name)).toEqual([
+      "REQUEST_LIMITER",
+      "BOOKING_LIMITER",
+    ]);
+    expect(config.triggers.crons).toEqual(["* * * * *"]);
+  });
+
+  it("keeps the booking burst and every period equal to what the app answers", () => {
+    const booking = config.ratelimits.find((entry) => entry.name === "BOOKING_LIMITER");
+
+    expect(booking?.simple.limit).toBe(BOOKING_BURST);
+    for (const entry of config.ratelimits) {
+      expect(entry.simple.period).toBe(RATE_LIMIT_PERIOD_SECONDS);
+    }
+  });
+});
+
+describe("the bundled edge modules", () => {
+  it("match app/routes and app/coach/articles (run `bun run edge:gen` after a change)", async () => {
+    expect(await staleEdgeModules()).toEqual([]);
+  });
+});

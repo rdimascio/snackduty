@@ -2,7 +2,7 @@ import type { SessionService as Sessions } from "./application-contracts";
 import type { Db, Dialect } from "@lesto/db";
 
 import { lesto } from "@lesto/web";
-import type { Lesto } from "@lesto/web";
+import type { Handler, Lesto } from "@lesto/web";
 import type { Clock } from "./application-contracts";
 import type { LestoAppConfig } from "@lesto/kernel";
 
@@ -171,6 +171,8 @@ export interface ApplicationOptions {
   /** The current request's `ctx.waitUntil` in a Worker; unset, a request waits for its first send. */
   readonly currentAfterResponse?: CurrentAfterResponse;
   readonly inlineSendTimeoutMs?: number;
+  /** The `POST /book` limit; without it, the token bucket in the SQL rate-limit store. */
+  readonly bookingPostLimit?: Handler;
 }
 export const applicationMigrations = [
   createIdentity,
@@ -319,7 +321,7 @@ export function createApplication(options: ApplicationOptions) {
     coachBooking: {
       requests: lessonRequests,
       ...currentAfterResponse,
-      postLimit: bookingPostRateLimit({ sql: options.sql, ...dialect }),
+      postLimit: options.bookingPostLimit ?? bookingPostRateLimit({ sql: options.sql, ...dialect }),
     } satisfies CoachBookingServices,
   };
 }
