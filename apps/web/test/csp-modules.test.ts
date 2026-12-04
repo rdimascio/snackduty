@@ -12,7 +12,15 @@ import {
   STRICT_CONTENT_SECURITY_POLICY,
   cspForModules,
 } from "../app/server/content-security-policy";
-import worker from "../worker";
+import { openEdgeFixture } from "./support/edge-worker";
+import type { EdgeFixture } from "./support/edge-worker";
+import {
+  MAIN_BALLPLAYER_POLICY,
+  MAIN_COACH_POLICY,
+  MAIN_FALLBACK_POLICY,
+  MAIN_SEEDED_HOST_POLICIES,
+  MAIN_SNACKDAY_POLICY,
+} from "./support/frozen-csp";
 import {
   RUNTIME_HOST,
   addOrganization,
@@ -22,22 +30,8 @@ import {
 } from "./support/tenant-fixture";
 import type { DatabaseOnlyOrganization, RuntimeFixture } from "./support/tenant-fixture";
 
-/** Captured from main 4e59f44 as literals, so no policy builder can hide a change here. */
-const MAIN_SNACKDAY_POLICY =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https://media.dimasciobaseball.com; font-src 'self'; connect-src 'self'; media-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
-
-const MAIN_COACH_POLICY =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; media-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
-
-const MAIN_BALLPLAYER_POLICY =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; media-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
-
-const MAIN_FALLBACK_POLICY = MAIN_SNACKDAY_POLICY;
-
 const MAIN_POLICY_BY_HOST: readonly (readonly [host: string, policy: string])[] = [
-  ["snackday.app", MAIN_SNACKDAY_POLICY],
-  ["dimasciobaseball.com", MAIN_COACH_POLICY],
-  ["ballplayer.co", MAIN_BALLPLAYER_POLICY],
+  ...MAIN_SEEDED_HOST_POLICIES,
   [RUNTIME_HOST, MAIN_FALLBACK_POLICY],
 ];
 
@@ -184,17 +178,49 @@ describe("the policy each host gets in production (runtime/application.ts)", () 
 });
 
 describe("the policy each host gets at the edge (worker.ts)", () => {
-  const executionContext = { waitUntil: () => undefined };
+  let edge: EdgeFixture | undefined;
 
-  const missingAssets = { fetch: () => Promise.resolve(new Response("", { status: 404 })) };
+  function edgeFixture(): EdgeFixture {
+    if (edge === undefined) throw new Error("edge worker did not open");
+    return edge;
+  }
 
-  it.each(MAIN_POLICY_BY_HOST)("serves %s main's exact header", async (host, policy) => {
-    const response = await worker.fetch(
-      new Request(`https://${host}/`, { headers: { host } }),
-      { ASSETS: missingAssets },
-      executionContext,
-    );
+  beforeAll(async () => {
+    edge = await openEdgeFixture();
+    for (const organization of DATABASE_ONLY_ORGANIZATIONS) {
+      await addOrganization(edge.sql, organization);
+    }
+  });
 
+  afterAll(() => edge?.close());
+
+  it.each(MAIN_SEEDED_HOST_POLICIES)("serves %s main's exact header", async (host, policy) => {
+    const response = await edgeFixture().fetch(host, "/");
+
+    expect(response.status).toBe(200);
     expect(response.headers.get("content-security-policy")).toBe(policy);
+  });
+
+  it("answers an unknown host 404 with the fallback policy", async () => {
+    const response = await edgeFixture().fetch(RUNTIME_HOST, "/");
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("content-security-policy")).toBe(MAIN_FALLBACK_POLICY);
+  });
+
+  it("gives a database-only organization the policy of its own modules", async () => {
+    const coachLike = await edgeFixture().fetch(COACH_LIKE.hostname, "/");
+    const cardsOnly = await edgeFixture().fetch(CARDS_ONLY.hostname, "/");
+
+    expect(coachLike.headers.get("content-security-policy")).toBe(MAIN_COACH_POLICY);
+    expect(cardsOnly.headers.get("content-security-policy")).toBe(MAIN_BALLPLAYER_POLICY);
+  });
+
+  it("keeps an organization's name and theme out of the header", async () => {
+    const lessons = await edgeFixture().fetch(HOSTILE_LESSONS.hostname, "/");
+    const cards = await edgeFixture().fetch(HOSTILE_CARDS.hostname, "/");
+
+    expect(lessons.headers.get("content-security-policy")).toBe(MAIN_SNACKDAY_POLICY);
+    expect(cards.headers.get("content-security-policy")).toBe(MAIN_BALLPLAYER_POLICY);
   });
 });

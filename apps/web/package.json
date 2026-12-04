@@ -8,7 +8,12 @@
     "dev": "bun --bun lesto dev",
     "build": "bun --bun lesto build",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "edge:gen": "bun scripts/edge-gen.ts",
+    "worker:assets": "bun scripts/worker-assets.ts",
+    "worker:dev": "bun run build && bun run worker:assets && wrangler dev --local",
+    "d1:migrate": "bun scripts/d1-migrate.ts",
+    "worker:proof": "bun run build && bun run worker:assets && bun build scripts/worker-proof.ts --target=node --external wrangler --outfile=dist/worker-proof.mjs && node dist/worker-proof.mjs"
   },
   "dependencies": {
     "@lesto/assets": "^0.3.0",
@@ -51,6 +56,7 @@
     "@types/react-dom": "^19.0.0",
     "happy-dom": "^21.0.4",
     "typescript": "^5.7.0",
-    "vitest": "^4.1.8"
+    "vitest": "^4.1.8",
+    "wrangler": "4.131.2"
   }
 }

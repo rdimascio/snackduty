@@ -126,9 +126,14 @@ function namespacedSessionStore(store: SessionStore, namespace: IdentityMode): S
 
 export async function identityServices(
   handle: SqlDatabase,
-  options: { readonly mode: IdentityMode; readonly clock?: () => number },
+  options: {
+    readonly mode: IdentityMode;
+    readonly clock?: () => number;
+    /** `false` when the deploy step already created the session table (the Worker). */
+    readonly installSchema?: boolean;
+  },
 ) {
-  await installSessionSchema(handle);
+  if (options.installSchema !== false) await installSessionSchema(handle);
   const store = sqlSessionStore(handle);
 
   return {

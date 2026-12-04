@@ -1,6 +1,5 @@
 import type { LestoResponse } from "@lesto/web";
 
-import { staticModulesForHost } from "../brand/brand";
 import {
   BALLPLAYER_ORGANIZATION_ID,
   COACH_ORGANIZATION_ID,
@@ -102,18 +101,12 @@ export function withContentSecurityPolicy<R extends { readonly headers: HeaderMa
   return { ...response, headers };
 }
 
-export type FetchHandle<Context> = (request: Request, ctx?: Context) => Promise<Response>;
-
-export function withBrandSecurityFetch<Context>(
-  handle: FetchHandle<Context>,
-): FetchHandle<Context> {
-  return async (request, ctx) => {
-    const response = await handle(request, ctx);
-    const secured = new Response(response.body, response);
-    secured.headers.set(
-      CONTENT_SECURITY_POLICY_HEADER,
-      cspForModules(staticModulesForHost(request.headers.get("host") ?? undefined)),
-    );
-    return secured;
-  };
+/** A copy of a fetch `Response` carrying the policy for `modules`, replacing any it had. */
+export function withModulesPolicy(
+  response: Response,
+  modules: Iterable<OrganizationModule>,
+): Response {
+  const secured = new Response(response.body, response);
+  secured.headers.set(CONTENT_SECURITY_POLICY_HEADER, cspForModules(modules));
+  return secured;
 }

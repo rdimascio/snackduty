@@ -12,7 +12,7 @@ import { logAccessLine, redactingLogRequest } from "../app/lib/server/access-log
 import { openRuntimeApplication } from "./application";
 import type { RuntimeApplication, RuntimeApplicationAdapters } from "./application";
 import type { RuntimeConfiguration, RuntimeEnvironment } from "./config";
-import { runtimeConfiguration } from "./config";
+import { INVITATION_KEY_NAME, invitationKeyBytes, runtimeConfiguration } from "./config";
 import { redactingRequestTracer } from "./tracing";
 import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 
@@ -105,14 +105,8 @@ export async function runRuntimeFromEnvironment(
   adapters: RuntimeServerAdapters = {},
 ): Promise<RunningRuntimeServer> {
   const configuration = runtimeConfiguration(environment);
-  const encodedKey = environment["SNACKDAY_INVITATION_OUTBOX_KEY"];
-  const decodedKey = encodedKey === undefined ? undefined : Buffer.from(encodedKey, "base64");
-  if (
-    decodedKey !== undefined &&
-    (decodedKey.byteLength !== 32 || decodedKey.toString("base64") !== encodedKey)
-  ) {
-    throw new Error("SNACKDAY_INVITATION_OUTBOX_KEY must be a base64-encoded 32-byte key.");
-  }
+  const encodedKey = environment[INVITATION_KEY_NAME];
+  const decodedKey = encodedKey === undefined ? undefined : invitationKeyBytes(encodedKey);
   const invitationCipher =
     adapters.invitationCipher ??
     (decodedKey === undefined ? undefined : aesGcmInvitationPayloadCipher(decodedKey));

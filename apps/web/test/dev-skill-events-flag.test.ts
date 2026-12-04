@@ -73,7 +73,11 @@ describe("development seed and sign-in route registration", () => {
   }, 60_000);
 
   it("is never imported by the production Worker or runtime entry", async () => {
-    const files = [join(webRoot, "worker.ts"), ...(await sourceFiles(join(webRoot, "runtime")))];
+    const files = [
+      join(webRoot, "worker.ts"),
+      ...(await sourceFiles(join(webRoot, "runtime"))),
+      ...(await sourceFiles(join(webRoot, "edge"))),
+    ];
     expect(files.length).toBeGreaterThan(1);
     for (const file of files) {
       expect(await readFile(file, "utf8")).not.toMatch(
