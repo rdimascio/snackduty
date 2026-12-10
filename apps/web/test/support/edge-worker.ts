@@ -51,6 +51,8 @@ export interface EdgeFixtureOptions {
   readonly assets?: AssetFetcher;
   readonly env?: Partial<WorkerEnv>;
   readonly bookingLimit?: number;
+  /** Wraps the migrated SQLite handle the Worker reads, so a test can fail its reads. */
+  readonly wrapSql?: (sql: SqlDatabase) => SqlDatabase;
 }
 
 const GENEROUS_LIMIT = 1_000_000;
@@ -81,7 +83,8 @@ export async function openEdgeFixture(options: EdgeFixtureOptions = {}): Promise
       waiting.push(promise);
     },
   };
-  const worker = createEdgeWorker({ openSql: () => opened.db });
+  const served = options.wrapSql?.(opened.db) ?? opened.db;
+  const worker = createEdgeWorker({ openSql: () => served });
   return {
     worker,
     env,

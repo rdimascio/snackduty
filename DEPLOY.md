@@ -3,7 +3,8 @@
 The Worker (`apps/web/worker.ts`, config `apps/web/wrangler.jsonc`) serves snackday.app,
 dimasciobaseball.com and ballplayer.co from one D1 database. Run these steps in order from
 the repo root, logged in with `npx wrangler login` (the only step that needs a Cloudflare
-account). Each step says whether it can be undone.
+account). Each step says whether it can be undone. Node 22 or later must be on the path:
+`d1:migrate` and `worker:proof` run Wrangler under Node, because Bun cannot host it.
 
 Before you start, prove the build locally (no login):
 
@@ -13,6 +14,8 @@ bun run worker:proof
 ```
 
 All checks must say PASS.
+
+The Worker starts with an empty database. No step copies rows from the VM runtime.
 
 ## 1. Create the D1 database — reversible (`wrangler d1 delete snackday`)
 
@@ -28,14 +31,16 @@ Copy the `database_id` it prints into `apps/web/wrangler.jsonc`
 
 In `apps/web/wrangler.jsonc`, `vars`:
 
-- `SNACKDAY_EMAIL_FROM`: the sender, on the domain you onboard in step 5.
+- `SNACKDAY_EMAIL_FROM`: the sender, on the domain you onboard in step 6.
 - `SNACKDAY_COACH_REQUEST_TO`: where lesson requests go.
 - `SNACKDAY_PUBLIC_BASE_URL`: keep `https://snackday.app/`.
 - Optional `SNACKDAY_APPLE_CLIENT_ID`: set it to turn on Sign in with Apple.
 
-The two `ratelimits` `namespace_id` values (`1001`, `1002`) only need to be unique in the
-account. A missing or bad value makes every request answer 503 and logs one line
-`worker.boot_failed` with the names of the bad entries (never their values).
+The committed addresses end in `.invalid`, and the Worker refuses them: until you replace
+both, every request answers 503. The two `ratelimits` `namespace_id` values (`1001`, `1002`)
+only need to be unique in the account. A missing or bad value makes every request answer
+503 and logs one line `worker.boot_failed` with the names of the bad entries (never their
+values).
 
 ## 3. Apply the migrations — not reversible in place; Time Travel restores it
 
@@ -45,7 +50,8 @@ bun run d1:migrate -- --remote             # from apps/web
 ```
 
 `d1:migrate` runs the app's own migrator against the remote D1 binding through Wrangler's
-platform proxy. It is the same code `bun run worker:proof` runs on local D1. D1 has no
+platform proxy. Every `worker:proof` (and so CI) runs the same script with `--fresh`, on an
+in-memory local D1, and fails unless every migration applies. D1 has no
 transaction around one migration, so a migration that fails halfway stays half applied:
 restore with `npx wrangler d1 time-travel restore snackday --bookmark=<bookmark>` and run
 it again. Run it again before each deploy that adds a migration; a run with nothing to do
@@ -57,13 +63,24 @@ applies nothing. The Worker never migrates per request.
 openssl rand -base64 32 | npx wrangler secret put SNACKDAY_INVITATION_OUTBOX_KEY
 ```
 
-This key seals pending invitation emails. Use the VM's current key if invitations are
-still pending there; a new key makes those pending payloads unreadable.
+This key seals pending invitation emails. Keep it: a new key makes every pending payload
+unreadable.
 
-## 5. Onboard the email sender domain — reversible (remove the domain and its records)
+## 5. Move DNS to Cloudflare, with no change to what the hosts serve — reversible (switch the nameservers back)
+
+Email Service sends only from a domain whose zone is active in this Cloudflare account,
+so the zones move before step 6. Nothing points at the Worker yet.
+
+For each of snackday.app, dimasciobaseball.com and ballplayer.co: lower the TTLs a day
+ahead, add the zone to Cloudflare, copy every existing record (including the Namecheap mail
+forwarding MX records and the one root SPF record), set every copied A, AAAA and CNAME
+record to **DNS only** (grey cloud), then switch the nameservers at the registrar. Wait until the zone shows **Active**. Each host still serves what it served
+before.
+
+## 6. Onboard the email sender domain — reversible (remove the domain and its records)
 
 Dashboard: **Compute > Email Service > Email Sending > Onboard Domain**, pick the domain of
-`SNACKDAY_EMAIL_FROM`. The domain must be a zone in this Cloudflare account.
+`SNACKDAY_EMAIL_FROM`.
 
 - Cloudflare adds MX, SPF and DKIM records on `cf-bounce.<domain>` and
   `cf-bounce._domainkey.<domain>`. These are separate names from the root.
@@ -77,7 +94,7 @@ Dashboard: **Compute > Email Service > Email Sending > Onboard Domain**, pick th
   rows stay `pending`, and after `MAX_EMAIL_ATTEMPTS` they become `failed`. Do not take
   live bookings or send invitations before this step is done.
 
-## 6. Deploy to workers.dev — reversible (`wrangler rollback`, or delete the Worker)
+## 7. Deploy to workers.dev — reversible (`wrangler rollback`, or delete the Worker)
 
 ```sh
 cd apps/web
@@ -88,17 +105,18 @@ npx wrangler deploy
 
 This also creates the Cron Trigger (`* * * * *`) that retries pending email.
 
-## 7. Smoke checks on preview hosts — reversible (delete the rows)
+## 8. Smoke checks on preview hosts — reversible (delete the rows)
 
 The Worker answers only hosts in `organization_hostnames`, so the workers.dev host itself
-answers 404. That 404 is the first check: it proves boot, config and a D1 read.
+answers 404. That 404 proves boot, config and a hostname read that answered: when the read
+fails, a host outside the seeded three answers 503 instead.
 
 ```sh
 curl -si https://snackday.<your-subdomain>.workers.dev/ | head -1    # HTTP/2 404
 ```
 
-To see each brand before DNS, upload preview versions under one alias per brand and map
-those preview hosts to their organizations for the length of the check:
+To see each brand before the cutover, upload preview versions under one alias per brand and
+map those preview hosts to their organizations for the length of the check:
 
 ```sh
 npx wrangler versions upload --preview-alias app
@@ -116,25 +134,37 @@ and one test `POST /book` lands as one `lesson_requests` row that becomes `sent`
 npx wrangler d1 execute snackday --remote --command "SELECT email_status, email_attempts, email_last_error FROM lesson_requests"
 ```
 
+A row with `E_SENDER_*` in `email_last_error` means step 6 is not done. It stays `pending`
+with a retry up to an hour away, and becomes `failed` after 8 attempts. After you fix step
+6, queue those lesson requests now (the Cron run sends them within a minute):
+
+```sh
+npx wrangler d1 execute snackday --remote --command "UPDATE lesson_requests SET email_status = 'pending', email_attempts = 0, email_last_error = NULL, email_next_attempt_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE email_status IN ('pending', 'failed') AND email_last_error IS NOT NULL"
+```
+
+A failed invitation has no payload left; resend it from the team page.
+
 Then remove the preview rows:
 
 ```sh
 npx wrangler d1 execute snackday --remote --command "DELETE FROM organization_hostnames WHERE hostname LIKE '%.workers.dev'"
 ```
 
-## 8. DNS — reversible (switch the nameservers or records back)
+## 9. Cut over — reversible (remove the Custom Domains and put the saved records back)
 
-Move each zone to Cloudflare (lower the TTLs a day ahead), re-create the
-Namecheap mail forwarding records (MX and the one root SPF) in Cloudflare DNS, then attach
-each hostname to the Worker as a Custom Domain (`snackday.app`, `www.snackday.app`,
+Attach each hostname to the Worker as a Custom Domain (`snackday.app`, `www.snackday.app`,
 `dimasciobaseball.com`, `www.dimasciobaseball.com`, `ballplayer.co`, `www.ballplayer.co`).
-Repeat the step 7 checks on the real hosts.
+A Custom Domain cannot be created on a hostname that has a CNAME record, so save and
+delete that hostname's A, AAAA or CNAME record from step 5 first. Leave the MX and TXT
+records. Repeat the step 8 checks on the real hosts.
 
 ## Local development
 
 ```sh
 cd apps/web
 echo "SNACKDAY_INVITATION_OUTBOX_KEY=$(openssl rand -base64 32)" > .dev.vars
+echo "SNACKDAY_EMAIL_FROM=team@mail.snackday.test" >> .dev.vars        # replaces the .invalid placeholder
+echo "SNACKDAY_COACH_REQUEST_TO=coach@snackday.test" >> .dev.vars
 bun run d1:migrate          # local D1 in .wrangler/state
 bun run worker:dev          # wrangler dev --local
 curl -H "Host: dimasciobaseball.com" http://127.0.0.1:8787/

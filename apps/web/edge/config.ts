@@ -112,11 +112,26 @@ class NameCollector {
   }
 }
 
+/** RFC 2606 reserves this top-level domain so it never resolves; the committed placeholders use it. */
+const UNDELIVERABLE_DOMAIN_SUFFIX = ".invalid";
+
+function deliverableAddress(value: string): string {
+  if (value.toLowerCase().endsWith(UNDELIVERABLE_DOMAIN_SUFFIX)) {
+    throw new RuntimeConfigurationError("an address that cannot receive mail");
+  }
+  return value;
+}
+
 function emailAddress(value: string): string {
   if (!z.email().safeParse(value).success) {
     throw new RuntimeConfigurationError("not one email address");
   }
-  return value;
+  return deliverableAddress(value);
+}
+
+function deliverableCoachRequestTo(vars: EnvironmentText): string | undefined {
+  const to = coachRequestTo(vars);
+  return to === undefined ? undefined : deliverableAddress(to);
 }
 
 /** The typed Worker configuration, or a {@link WorkerConfigurationError} naming every bad entry. */
@@ -141,7 +156,7 @@ export function workerConfiguration(env: WorkerEnv): WorkerConfiguration {
     vars[INVITATION_KEY_NAME],
     invitationKeyBytes,
   );
-  const coachTo = collector.parsed(VAR_NAMES.coachRequestTo, () => coachRequestTo(vars));
+  const coachTo = collector.parsed(VAR_NAMES.coachRequestTo, () => deliverableCoachRequestTo(vars));
   const loggingSafe = collector.parsed(VAR_NAMES.upstreamCredentialPathLoggingSafe, () =>
     explicitBoolean(
       vars[VAR_NAMES.upstreamCredentialPathLoggingSafe],

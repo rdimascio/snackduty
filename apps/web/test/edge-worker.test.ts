@@ -1,3 +1,4 @@
+import type { SqlDatabase } from "@lesto/db";
 import { afterAll, describe, expect, it } from "vitest";
 import { unstable_readConfig } from "wrangler";
 
@@ -7,11 +8,35 @@ import { staleEdgeModules } from "../edge/manifest-source";
 import { RATE_LIMIT_PERIOD_SECONDS, RATE_LIMITED } from "../edge/rate-limit";
 import { MISSING_ASSETS, openEdgeFixture } from "./support/edge-worker";
 import type { EdgeFixture } from "./support/edge-worker";
+import { MAIN_COACH_POLICY, MAIN_FALLBACK_POLICY } from "./support/frozen-csp";
 import { TEST_VARS } from "./support/worker-vars";
 
+const committedConfig = unstable_readConfig({
+  config: new URL("../wrangler.jsonc", import.meta.url).pathname,
+});
+
 const COACH_HOST = "dimasciobaseball.com";
+const DATABASE_ONLY_HOST = "club.example.test";
+const PLACEHOLDER_ADDRESS = "replace-before-deploy@example.invalid";
 const CLIENT_IP = "203.0.113.9";
 const BOOKING_BURST = 5;
+
+/** Fails every `organization_hostnames` read while `failing` is true. */
+function hostnameReadSwitch() {
+  const state = { failing: true };
+  const refused = () => Promise.reject(new Error("hostname read refused"));
+  const wrapSql = (sql: SqlDatabase): SqlDatabase => ({
+    ...(sql.dialect === undefined ? {} : { dialect: sql.dialect }),
+    exec: (text) => sql.exec(text),
+    prepare: (text) =>
+      state.failing && text.includes("organization_hostnames")
+        ? { run: refused, get: refused, all: refused }
+        : sql.prepare(text),
+    transaction: (fn) => sql.transaction(fn),
+    batch: (statements) => sql.batch(statements),
+  });
+  return { state, wrapSql };
+}
 
 const fixtures: EdgeFixture[] = [];
 
@@ -110,6 +135,24 @@ describe("Worker configuration", () => {
     expect((error as Error).message).not.toContain(secret);
   });
 
+  it("refuses .invalid placeholder addresses, so a deploy that skips step 2 fails boot", () => {
+    const env: WorkerEnv = {
+      ...complete,
+      SNACKDAY_EMAIL_FROM: PLACEHOLDER_ADDRESS,
+      SNACKDAY_COACH_REQUEST_TO: PLACEHOLDER_ADDRESS.toUpperCase(),
+    };
+
+    expect(() => workerConfiguration(env)).toThrow(WorkerConfigurationError);
+    try {
+      workerConfiguration(env);
+    } catch (error) {
+      expect((error as WorkerConfigurationError).names).toEqual([
+        "SNACKDAY_EMAIL_FROM",
+        "SNACKDAY_COACH_REQUEST_TO",
+      ]);
+    }
+  });
+
   it("answers 503 and logs only the code and names when boot fails", async () => {
     const fixture = await edge({ env: { SNACKDAY_INVITATION_OUTBOX_KEY: "short" } });
     let status = 0;
@@ -156,6 +199,39 @@ describe("the Worker front door", () => {
 
     expect((await fixture.fetch("www.ballplayer.co", "/")).status).toBe(404);
     expect((await fixture.fetch("ballplayer.co", "/")).status).toBe(200);
+  });
+
+  it("answers 503, not 404, for a database-only host while the hostname read fails", async () => {
+    const reads = hostnameReadSwitch();
+    const fixture = await edge({ wrapSql: reads.wrapSql });
+    await fixture.sql
+      .prepare(
+        "INSERT INTO organization_hostnames (hostname, organization_id, kind, status, cf_custom_hostname_id, is_primary, created_at, updated_at) VALUES (?, 'org_snackday', 'custom', 'active', NULL, 0, ?, ?)",
+      )
+      .run([DATABASE_ONLY_HOST, new Date(0).toISOString(), new Date(0).toISOString()]);
+    let response = new Response();
+    const lines = await capturedErrors(async () => {
+      response = await fixture.fetch(DATABASE_ONLY_HOST, "/");
+    });
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("30");
+    expect(response.headers.get("content-security-policy")).toBe(MAIN_FALLBACK_POLICY);
+    expect(lines).toEqual([JSON.stringify({ level: "error", event: "tenant.resolve_failed" })]);
+
+    reads.state.failing = false;
+    expect((await fixture.fetch(DATABASE_ONLY_HOST, "/")).status).toBe(200);
+  });
+
+  it("still serves a seeded host from the static map when the hostname read fails", async () => {
+    const fixture = await edge({ wrapSql: hostnameReadSwitch().wrapSql });
+    let response = new Response();
+    await capturedErrors(async () => {
+      response = await fixture.fetch(COACH_HOST, "/");
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-security-policy")).toBe(MAIN_COACH_POLICY);
   });
 });
 
@@ -215,9 +291,7 @@ describe("POST /book on the Worker", () => {
 });
 
 describe("wrangler.jsonc", () => {
-  const config = unstable_readConfig({
-    config: new URL("../wrangler.jsonc", import.meta.url).pathname,
-  });
+  const config = committedConfig;
 
   it("declares every binding the Worker reads", () => {
     expect(config.d1_databases.map((entry) => entry.binding)).toEqual(["DB"]);
