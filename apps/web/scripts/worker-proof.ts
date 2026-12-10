@@ -162,7 +162,7 @@ async function proveMainWorker(): Promise<void> {
     const sql = await databaseOf(harness);
     const applied = await migrateAndSeed(sql);
     check(
-      "migrations apply to D1 from the deploy script",
+      "migrations apply to D1 through migrateWorkerDatabase",
       applied.length === applicationMigrations.length,
       `${applied.length} of ${applicationMigrations.length} applied`,
     );

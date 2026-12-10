@@ -65,6 +65,7 @@ interface EdgeApplication {
   readonly db: Db;
   readonly serve: FetchHandler;
   readonly unknownHost: FetchHandler;
+  readonly tenantUnavailable: FetchHandler;
   readonly senders: PendingEmailSenders;
   readonly clock: Clock;
 }
@@ -73,6 +74,18 @@ const UNKNOWN_HOST: LestoResponse = {
   status: 404,
   headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
   body: "Not Found",
+};
+
+const TENANT_READ_RETRY_SECONDS = 30;
+
+const TENANT_UNAVAILABLE: LestoResponse = {
+  status: 503,
+  headers: {
+    "content-type": "text/plain; charset=utf-8",
+    "cache-control": "no-store",
+    "retry-after": String(TENANT_READ_RETRY_SECONDS),
+  },
+  body: "Service Unavailable",
 };
 
 const BOOT_FAILED_STATUS = 503;
@@ -202,6 +215,7 @@ async function buildEdgeApplication(
       toFetchHandler((method, path, request) => app.handle(method, path, request), { logRequest }),
     ),
     unknownHost: toFetchHandler(() => Promise.resolve(UNKNOWN_HOST), { logRequest }),
+    tenantUnavailable: toFetchHandler(() => Promise.resolve(TENANT_UNAVAILABLE), { logRequest }),
     senders: {
       lessonRequests: application.lessonRequests,
       invitationEmail: application.invitationEmail,
@@ -210,21 +224,27 @@ async function buildEdgeApplication(
   };
 }
 
+type HostLookup =
+  | { readonly kind: "tenant"; readonly modules: readonly OrganizationModule[] }
+  | { readonly kind: "unknown" }
+  | { readonly kind: "unavailable" };
+
 /**
- * The modules of the organization this host names, or `undefined` for a host
- * with no active row. A failed read serves only the seeded hosts, from the
- * static map, which is what the app router falls back to as well.
+ * A failed read serves a seeded host from the static map, which is what the
+ * app router falls back to as well. Any other host cannot be told apart from
+ * an unknown one without the read, so it is unavailable, not unknown.
  */
-async function hostModules(
-  db: Db,
-  host: string | undefined,
-): Promise<readonly OrganizationModule[] | undefined> {
+async function lookUpHost(db: Db, host: string | undefined): Promise<HostLookup> {
+  let modules: readonly OrganizationModule[] | undefined;
   try {
-    return (await resolveTenant(db, host))?.modules;
+    modules = (await resolveTenant(db, host))?.modules;
   } catch {
     console.error(TENANT_RESOLVE_FAILED);
-    return STATIC_HOST_ORGANIZATIONS.has(hostName(host)) ? staticModulesForHost(host) : undefined;
+    return STATIC_HOST_ORGANIZATIONS.has(hostName(host))
+      ? { kind: "tenant", modules: staticModulesForHost(host) }
+      : { kind: "unavailable" };
   }
+  return modules === undefined ? { kind: "unknown" } : { kind: "tenant", modules };
 }
 
 async function serveRequest(
@@ -233,11 +253,18 @@ async function serveRequest(
   ctx: WorkerExecutionContext,
 ): Promise<Response> {
   const host = request.headers.get("host") ?? undefined;
-  const modules = await hostModules(edge.db, host);
-  if (modules === undefined) {
-    return withModulesPolicy(await edge.unknownHost(request, ctx), staticModulesForHost(host));
+  const lookup = await lookUpHost(edge.db, host);
+  switch (lookup.kind) {
+    case "tenant":
+      return withModulesPolicy(await edge.serve(request, ctx), lookup.modules);
+    case "unknown":
+      return withModulesPolicy(await edge.unknownHost(request, ctx), staticModulesForHost(host));
+    case "unavailable":
+      return withModulesPolicy(
+        await edge.tenantUnavailable(request, ctx),
+        staticModulesForHost(host),
+      );
   }
-  return withModulesPolicy(await edge.serve(request, ctx), modules);
 }
 
 /** One app per isolate, built from `env` on the first request or Cron run. */
