@@ -14,7 +14,7 @@
     "worker:dev": "bun run build && bun run worker:assets && wrangler dev --local",
     "d1:bundle": "bun build scripts/d1-migrate.ts --target=node --external wrangler --outfile=dist/d1-migrate.mjs",
     "d1:migrate": "bun run d1:bundle && node dist/d1-migrate.mjs",
-    "worker:proof": "bun run build && bun run worker:assets && bun run d1:migrate && bun build scripts/worker-proof.ts --target=node --external wrangler --outfile=dist/worker-proof.mjs && node dist/worker-proof.mjs"
+    "worker:proof": "bun run build && bun run worker:assets && bun run d1:migrate --fresh && bun build scripts/worker-proof.ts --target=node --external wrangler --outfile=dist/worker-proof.mjs && node dist/worker-proof.mjs"
   },
   "dependencies": {
     "@lesto/assets": "^0.3.0",

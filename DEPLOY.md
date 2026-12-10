@@ -50,7 +50,8 @@ bun run d1:migrate -- --remote             # from apps/web
 ```
 
 `d1:migrate` runs the app's own migrator against the remote D1 binding through Wrangler's
-platform proxy. CI runs the same script on local D1 in every `worker:proof`. D1 has no
+platform proxy. Every `worker:proof` (and so CI) runs the same script with `--fresh`, on an
+in-memory local D1, and fails unless every migration applies. D1 has no
 transaction around one migration, so a migration that fails halfway stays half applied:
 restore with `npx wrangler d1 time-travel restore snackday --bookmark=<bookmark>` and run
 it again. Run it again before each deploy that adds a migration; a run with nothing to do
@@ -72,8 +73,8 @@ so the zones move before step 6. Nothing points at the Worker yet.
 
 For each of snackday.app, dimasciobaseball.com and ballplayer.co: lower the TTLs a day
 ahead, add the zone to Cloudflare, copy every existing record (including the Namecheap mail
-forwarding MX records and the one root SPF record), then switch the nameservers at the
-registrar. Wait until the zone shows **Active**. Each host still serves what it served
+forwarding MX records and the one root SPF record), set every copied A, AAAA and CNAME
+record to **DNS only** (grey cloud), then switch the nameservers at the registrar. Wait until the zone shows **Active**. Each host still serves what it served
 before.
 
 ## 6. Onboard the email sender domain — reversible (remove the domain and its records)
@@ -133,12 +134,12 @@ and one test `POST /book` lands as one `lesson_requests` row that becomes `sent`
 npx wrangler d1 execute snackday --remote --command "SELECT email_status, email_attempts, email_last_error FROM lesson_requests"
 ```
 
-A row that is `failed` with `E_SENDER_*` in `email_last_error` means step 6 is not done.
-After you fix it, queue the failed lesson requests again (the Cron run sends them within a
-minute):
+A row with `E_SENDER_*` in `email_last_error` means step 6 is not done. It stays `pending`
+with a retry up to an hour away, and becomes `failed` after 8 attempts. After you fix step
+6, queue those lesson requests now (the Cron run sends them within a minute):
 
 ```sh
-npx wrangler d1 execute snackday --remote --command "UPDATE lesson_requests SET email_status = 'pending', email_attempts = 0, email_last_error = NULL, email_next_attempt_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE email_status = 'failed'"
+npx wrangler d1 execute snackday --remote --command "UPDATE lesson_requests SET email_status = 'pending', email_attempts = 0, email_last_error = NULL, email_next_attempt_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE email_status IN ('pending', 'failed') AND email_last_error IS NOT NULL"
 ```
 
 A failed invitation has no payload left; resend it from the team page.
@@ -162,6 +163,8 @@ records. Repeat the step 8 checks on the real hosts.
 ```sh
 cd apps/web
 echo "SNACKDAY_INVITATION_OUTBOX_KEY=$(openssl rand -base64 32)" > .dev.vars
+echo "SNACKDAY_EMAIL_FROM=team@mail.snackday.test" >> .dev.vars        # replaces the .invalid placeholder
+echo "SNACKDAY_COACH_REQUEST_TO=coach@snackday.test" >> .dev.vars
 bun run d1:migrate          # local D1 in .wrangler/state
 bun run worker:dev          # wrangler dev --local
 curl -H "Host: dimasciobaseball.com" http://127.0.0.1:8787/

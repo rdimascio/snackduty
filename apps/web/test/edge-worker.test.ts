@@ -8,7 +8,7 @@ import { staleEdgeModules } from "../edge/manifest-source";
 import { RATE_LIMIT_PERIOD_SECONDS, RATE_LIMITED } from "../edge/rate-limit";
 import { MISSING_ASSETS, openEdgeFixture } from "./support/edge-worker";
 import type { EdgeFixture } from "./support/edge-worker";
-import { MAIN_FALLBACK_POLICY } from "./support/frozen-csp";
+import { MAIN_COACH_POLICY, MAIN_FALLBACK_POLICY } from "./support/frozen-csp";
 import { TEST_VARS } from "./support/worker-vars";
 
 const committedConfig = unstable_readConfig({
@@ -17,21 +17,25 @@ const committedConfig = unstable_readConfig({
 
 const COACH_HOST = "dimasciobaseball.com";
 const DATABASE_ONLY_HOST = "club.example.test";
+const PLACEHOLDER_ADDRESS = "replace-before-deploy@example.invalid";
 const CLIENT_IP = "203.0.113.9";
 const BOOKING_BURST = 5;
 
-function failingHostnameReads(sql: SqlDatabase): SqlDatabase {
+/** Fails every `organization_hostnames` read while `failing` is true. */
+function hostnameReadSwitch() {
+  const state = { failing: true };
   const refused = () => Promise.reject(new Error("hostname read refused"));
-  return {
+  const wrapSql = (sql: SqlDatabase): SqlDatabase => ({
     ...(sql.dialect === undefined ? {} : { dialect: sql.dialect }),
     exec: (text) => sql.exec(text),
     prepare: (text) =>
-      text.includes("organization_hostnames")
+      state.failing && text.includes("organization_hostnames")
         ? { run: refused, get: refused, all: refused }
         : sql.prepare(text),
     transaction: (fn) => sql.transaction(fn),
     batch: (statements) => sql.batch(statements),
-  };
+  });
+  return { state, wrapSql };
 }
 
 const fixtures: EdgeFixture[] = [];
@@ -131,8 +135,12 @@ describe("Worker configuration", () => {
     expect((error as Error).message).not.toContain(secret);
   });
 
-  it("refuses the committed placeholder addresses, so a deploy that skips step 2 fails boot", () => {
-    const env = { ...complete, ...committedConfig.vars } as unknown as WorkerEnv;
+  it("refuses .invalid placeholder addresses, so a deploy that skips step 2 fails boot", () => {
+    const env: WorkerEnv = {
+      ...complete,
+      SNACKDAY_EMAIL_FROM: PLACEHOLDER_ADDRESS,
+      SNACKDAY_COACH_REQUEST_TO: PLACEHOLDER_ADDRESS.toUpperCase(),
+    };
 
     expect(() => workerConfiguration(env)).toThrow(WorkerConfigurationError);
     try {
@@ -193,8 +201,14 @@ describe("the Worker front door", () => {
     expect((await fixture.fetch("ballplayer.co", "/")).status).toBe(200);
   });
 
-  it("answers 503, not 404, for a database-only host when the hostname read fails", async () => {
-    const fixture = await edge({ wrapSql: failingHostnameReads });
+  it("answers 503, not 404, for a database-only host while the hostname read fails", async () => {
+    const reads = hostnameReadSwitch();
+    const fixture = await edge({ wrapSql: reads.wrapSql });
+    await fixture.sql
+      .prepare(
+        "INSERT INTO organization_hostnames (hostname, organization_id, kind, status, cf_custom_hostname_id, is_primary, created_at, updated_at) VALUES (?, 'org_snackday', 'custom', 'active', NULL, 0, ?, ?)",
+      )
+      .run([DATABASE_ONLY_HOST, new Date(0).toISOString(), new Date(0).toISOString()]);
     let response = new Response();
     const lines = await capturedErrors(async () => {
       response = await fixture.fetch(DATABASE_ONLY_HOST, "/");
@@ -204,16 +218,20 @@ describe("the Worker front door", () => {
     expect(response.headers.get("retry-after")).toBe("30");
     expect(response.headers.get("content-security-policy")).toBe(MAIN_FALLBACK_POLICY);
     expect(lines).toEqual([JSON.stringify({ level: "error", event: "tenant.resolve_failed" })]);
+
+    reads.state.failing = false;
+    expect((await fixture.fetch(DATABASE_ONLY_HOST, "/")).status).toBe(200);
   });
 
   it("still serves a seeded host from the static map when the hostname read fails", async () => {
-    const fixture = await edge({ wrapSql: failingHostnameReads });
-    let status = 0;
+    const fixture = await edge({ wrapSql: hostnameReadSwitch().wrapSql });
+    let response = new Response();
     await capturedErrors(async () => {
-      status = (await fixture.fetch(COACH_HOST, "/")).status;
+      response = await fixture.fetch(COACH_HOST, "/");
     });
 
-    expect(status).toBe(200);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-security-policy")).toBe(MAIN_COACH_POLICY);
   });
 });
 
