@@ -19,7 +19,7 @@ const COACH_HOST = "dimasciobaseball.com";
 const DATABASE_ONLY_HOST = "club.example.test";
 const PLACEHOLDER_ADDRESS = "replace-before-deploy@example.invalid";
 const CLIENT_IP = "203.0.113.9";
-const BOOKING_BURST = 5;
+const BOOKING_POSTS_PER_PERIOD = 1;
 
 /** Fails every `organization_hostnames` read while `failing` is true. */
 function hostnameReadSwitch() {
@@ -236,15 +236,15 @@ describe("the Worker front door", () => {
 });
 
 describe("POST /book on the Worker", () => {
-  it("keys the booking limit on CF-Connecting-IP and answers today's 429 past the burst", async () => {
-    const fixture = await edge({ bookingLimit: BOOKING_BURST });
+  it("keys the booking limit on CF-Connecting-IP and answers today's 429 past the limit", async () => {
+    const fixture = await edge({ bookingLimit: BOOKING_POSTS_PER_PERIOD });
     const statuses: number[] = [];
-    for (let attempt = 0; attempt <= BOOKING_BURST; attempt += 1) {
+    for (let attempt = 0; attempt <= BOOKING_POSTS_PER_PERIOD; attempt += 1) {
       statuses.push((await fixture.fetch(COACH_HOST, "/book", bookingForm())).status);
     }
     const refused = await fixture.fetch(COACH_HOST, "/book", bookingForm());
 
-    expect(statuses).toEqual([303, 303, 303, 303, 303, 429]);
+    expect(statuses).toEqual([...Array.from({ length: BOOKING_POSTS_PER_PERIOD }, () => 303), 429]);
     expect(refused.status).toBe(RATE_LIMITED.status);
     expect(await refused.text()).toBe("Too Many Requests");
     expect(refused.headers.get("retry-after")).toBe(String(RATE_LIMIT_PERIOD_SECONDS));
@@ -252,7 +252,7 @@ describe("POST /book on the Worker", () => {
     const row = (await fixture.sql.prepare("SELECT COUNT(*) AS n FROM lesson_requests").get()) as {
       n: number;
     };
-    expect(row.n).toBe(BOOKING_BURST);
+    expect(row.n).toBe(BOOKING_POSTS_PER_PERIOD);
   });
 
   it("sends the email through ctx.waitUntil, and the Cron run retries a pending row", async () => {
@@ -305,10 +305,10 @@ describe("wrangler.jsonc", () => {
     expect(config.triggers.crons).toEqual(["* * * * *"]);
   });
 
-  it("keeps the booking burst and every period equal to what the app answers", () => {
+  it("keeps the booking limit and every period equal to what the app answers", () => {
     const booking = config.ratelimits.find((entry) => entry.name === "BOOKING_LIMITER");
 
-    expect(booking?.simple.limit).toBe(BOOKING_BURST);
+    expect(booking?.simple.limit).toBe(BOOKING_POSTS_PER_PERIOD);
     for (const entry of config.ratelimits) {
       expect(entry.simple.period).toBe(RATE_LIMIT_PERIOD_SECONDS);
     }
