@@ -24,7 +24,7 @@ import {
   selectedEpisode,
   submitLessonAnswer,
 } from "../app/lessons/lesson-answers";
-import { formatLessonDuration } from "../app/lessons/lesson-card";
+import { formatLessonDuration } from "../app/lessons/lesson-answers";
 import { lessonServices, recordLessonAnswer } from "../app/lessons/lessons";
 import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { parseReelCatalog, parseReelEpisode } from "../app/lessons/reel-contract";
@@ -378,11 +378,17 @@ describe("lesson path", () => {
     ).toEqual(["its-ok-to-strike-out", "run-to-first"]);
   });
 
-  it("keeps the same path all week and every week", () => {
-    const monday = MONDAY_2026_10_26_NOON_UTC;
+  it("serves the same path through the app all week and every week", async () => {
+    const { app } = flagOn;
+    const cookie = await signIn(app);
+    const { teamId } = await seedTeam(app, cookie);
     for (const offset of [0, 3 * DAY_MS, 7 * DAY_MS, 14 * DAY_MS]) {
-      now = monday + offset;
-      expect(currentLesson().slug).toBe("its-ok-to-strike-out");
+      now = MONDAY_2026_10_26_NOON_UTC + offset;
+      const fresh = await signIn(app);
+      expect((await readPath(app, fresh, teamId)).lessons.map((lesson) => lesson.slug)).toEqual([
+        "its-ok-to-strike-out",
+        "run-to-first",
+      ]);
     }
   });
 
@@ -933,6 +939,37 @@ describe("lesson review follow-ups", () => {
     const page = await app.handle("GET", "/app", { headers: { cookie: freshCookie } });
     expect(page.status).toBe(200);
     expect(await pageText(page)).toContain('aria-label="Lessons"');
+  });
+
+  it("refuses an episode the team's age band leaves out of the path, and writes nothing", async () => {
+    const { app, sql } = flagOn;
+    const ownerCookie = await signIn(app);
+    const { teamId, seasonId, participantIds } = await seedTeam(app, ownerCookie);
+    const [casey] = participantIds;
+    const [item] = runToFirst.quiz;
+    if (casey === undefined || item === undefined) throw new Error("Seed data is missing.");
+    const guardianCookie = await joinAsSecondAdult(app, ownerCookie, teamId, casey);
+    const banded = await setSeasonBand(app, ownerCookie, teamId, seasonId, {
+      lessonAgeBand: { min: 8, max: 12 },
+    });
+    expect(banded.status).toBe(200);
+    expect(await pathSlugs(app, guardianCookie, teamId)).toEqual(["its-ok-to-strike-out"]);
+
+    const refused = await answer(
+      app,
+      guardianCookie,
+      teamId,
+      { participantId: casey, quizId: item.id, answer: item.answer },
+      runToFirst,
+    );
+    expect(refused.status).toBe(404);
+    expect(json(refused)).toEqual({ error: "lesson not found" });
+    for (const table of ["lesson_answers", "skill_events"]) {
+      const rows = (await sql
+        .prepare(`SELECT id FROM ${table} WHERE participant_id = ?`)
+        .all([casey])) as unknown[];
+      expect(rows).toHaveLength(0);
+    }
   });
 
   it("treats a double tap as one upsert and answers 200 every time", async () => {

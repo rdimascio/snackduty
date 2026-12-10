@@ -395,9 +395,9 @@ async function pathAnswers(
       .all(),
   );
   return rows
+    .filter((row) => path.some((lesson) => isSameEpisode(lesson, row)))
     .map(projectAnswer)
-    .filter((answer) => path.some((lesson) => isSameEpisode(lesson, answer)))
-    .sort(
+    .toSorted(
       (left, right) =>
         left.participantId.localeCompare(right.participantId) ||
         left.seriesId.localeCompare(right.seriesId) ||

@@ -345,6 +345,30 @@ describe("Reel skill map", () => {
 });
 
 describe("skill events from lesson answers", () => {
+  it("dates the event in UTC and still saves the answer when the season time zone is invalid", async () => {
+    const { app, guardianCookie, teamId, casey, lesson } = await guardianFixture(
+      flagOn,
+      runToFirst.lesson,
+    );
+    const [first] = lesson.quiz;
+    if (first === undefined) throw new Error("Lesson has no quiz.");
+    await flagOn.sql
+      .prepare("UPDATE seasons SET time_zone = ? WHERE team_id = ?")
+      .run(["Mars/Olympus", teamId]);
+
+    const response = await answer(app, guardianCookie, teamId, {
+      participantId: casey,
+      quizId: first.id,
+      answer: first.answer,
+    });
+    expect(response.status).toBe(200);
+    const [row] = await storedEvents(flagOn);
+    if (row === undefined) throw new Error("Event row is missing.");
+    expect(JSON.parse(row.event)).toMatchObject({
+      localDate: new Intl.DateTimeFormat("en-CA", { timeZone: "UTC" }).format(now),
+    });
+  });
+
   it("writes exactly one check_passed event for a first correct answer", async () => {
     const { app, guardianCookie, teamId, casey, lesson } = await guardianFixture(
       flagOn,

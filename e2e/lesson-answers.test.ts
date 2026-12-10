@@ -126,7 +126,7 @@ describe("lesson answers: the production card write refuses every adult who is n
 describe("lesson answers: a guardian works through the lesson path in the browser (parent)", () => {
   const scenario = useScenario();
 
-  test("finishing the first lesson opens the second, and both stay done after a reload", async () => {
+  test("finishing the first lesson unlocks the second, and both stay done after a reload", async () => {
     await asRole(scenario(), "parent", async (session) => {
       await session.open("/app");
       const card = main(session.page).locator('section[aria-label="Lessons"]');

@@ -5,8 +5,6 @@ import { formatLessonDuration } from "./lesson-answers";
 import type { LessonAnswerPlayer, LessonPathEntry } from "./lesson-answers";
 import type { LessonCardData, PathLesson } from "./lessons";
 
-export { formatLessonDuration } from "./lesson-answers";
-
 export interface LessonCardProps extends LessonCardData {
   readonly players: readonly LessonAnswerPlayer[];
 }
