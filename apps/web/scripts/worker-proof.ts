@@ -28,7 +28,7 @@ const SNACKDAY_HOST = "snackday.app";
 const FALCONS_TEAM = "team_seed_falcons";
 const FALCONS_SEASON = "season_seed_falcons";
 const CO_COACH_ACCOUNT = "account_seed_co_coach";
-const BOOKING_BURST = 5;
+const BOOKING_POSTS_PER_PERIOD = 1;
 const SEE_OTHER = 303;
 const CREATED = 201;
 const NOT_FOUND = 404;
@@ -214,13 +214,13 @@ async function proveMainWorker(): Promise<void> {
     );
 
     const statuses: number[] = [];
-    for (let attempt = 0; attempt <= BOOKING_BURST; attempt += 1) {
+    for (let attempt = 0; attempt <= BOOKING_POSTS_PER_PERIOD; attempt += 1) {
       const response = await bookingPost(harness, "203.0.113.7");
       statuses.push(response.status);
-      if (attempt === BOOKING_BURST) {
+      if (attempt === BOOKING_POSTS_PER_PERIOD) {
         const body = await response.text();
         check(
-          "POST /book answers today's 429 after the burst",
+          "POST /book answers today's 429 past the limit",
           response.status === RATE_LIMITED.status &&
             body === RATE_LIMITED.body &&
             response.headers.get("retry-after") !== null,
@@ -231,8 +231,8 @@ async function proveMainWorker(): Promise<void> {
       }
     }
     check(
-      "the first five posts from one client are accepted",
-      statuses.slice(0, BOOKING_BURST).every((status) => status === SEE_OTHER),
+      "every post within the limit from one client is accepted",
+      statuses.slice(0, BOOKING_POSTS_PER_PERIOD).every((status) => status === SEE_OTHER),
       `statuses ${statuses.join(",")}`,
     );
     const otherClient = await bookingPost(harness, "203.0.113.8");
@@ -245,7 +245,7 @@ async function proveMainWorker(): Promise<void> {
     const stored = await count(sql, "lesson_requests");
     check(
       "accepted posts store one lesson request each; the refused post stores none",
-      stored === BOOKING_BURST + 1,
+      stored === BOOKING_POSTS_PER_PERIOD + 1,
       `${stored} rows`,
     );
 
