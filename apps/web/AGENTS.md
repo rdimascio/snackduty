@@ -8,8 +8,8 @@ TypeScript framework (ESM, run directly — no build step for the source).
 - `bun run dev` — start the dev server (`lesto dev`). Boots the app, runs
   migrations, and serves request dispatch.
 - `bun run build` — build the client bundle and prerender (`lesto build`).
-- `lesto deploy --cloudflare` — prerender to `out/` and `wrangler deploy` the
-  Worker (`worker.ts`).
+- `bun run worker:proof` — run the Worker (`worker.ts`) on local Miniflare and
+  check it. Deploy steps: `DEPLOY.md` at the repo root.
 
 ## Drive the app over MCP (the agent control plane)
 

@@ -1,11 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   logAccessLine,
   redactCredentialPath,
   redactingLogRequest,
 } from "../app/lib/server/access-log";
-import worker from "../worker";
+import { openEdgeFixture } from "./support/edge-worker";
+import type { EdgeFixture } from "./support/edge-worker";
 
 // A realistic invitation token: the 32-byte hex `generateInviteToken` mints.
 const TOKEN = "8bf4992a63d80243fd37c9da6451cd5dbdbc41bc2b34ba761dad6f93f04fa7a5";
@@ -121,17 +122,19 @@ async function captureConsole(run: () => unknown): Promise<string[]> {
 
 // The edge Worker with a stub assets binding that always misses, so every
 // request falls through to the app handler this app actually deploys.
-const missingAssets = { fetch: () => Promise.resolve(new Response("", { status: 404 })) };
-const executionContext = { waitUntil: () => Promise.resolve() };
+let edge: EdgeFixture | undefined;
+
+beforeAll(async () => {
+  edge = await openEdgeFixture();
+  await edge.fetch("snackday.app", "/");
+});
+
+afterAll(() => edge?.close());
 
 async function edgeAccessLines(path: string): Promise<Record<string, unknown>[]> {
-  const lines = await captureConsole(() =>
-    worker.fetch(
-      new Request(`https://snackday.test${path}`),
-      { ASSETS: missingAssets },
-      executionContext,
-    ),
-  );
+  const fixture = edge;
+  if (fixture === undefined) throw new Error("edge worker did not open");
+  const lines = await captureConsole(() => fixture.fetch("snackday.app", path));
 
   return lines.map((line) => JSON.parse(line) as Record<string, unknown>);
 }
@@ -181,8 +184,9 @@ describe("the deployed edge handler", () => {
     expect(access?.["status"]).toBe(200);
   });
 
-  // The DB-less Worker serves no feed, but a live feed URL pasted at the edge
-  // still hits the access log — with the credential already gone.
+  // The Worker keeps calendar feeds off until upstream path logging is safe,
+  // but a live feed URL pasted at the edge still hits the access log — with
+  // the credential already gone.
   it("redacts a calendar feed poll that reaches the edge", async () => {
     const [access, ...rest] = await edgeAccessLines(`/calendar/feed/${TOKEN}`);
 

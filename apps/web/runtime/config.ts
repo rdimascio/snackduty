@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import { runtimeRelease } from "./release";
@@ -35,6 +36,21 @@ export class RuntimeConfigurationError extends Error {
   readonly code = "RUNTIME_CONFIGURATION_INVALID";
 }
 
+export const INVITATION_KEY_NAME = "SNACKDAY_INVITATION_OUTBOX_KEY";
+
+const INVITATION_KEY_BYTES = 32;
+
+/** The AES-GCM key that seals pending invitation emails, from its base64 text. */
+export function invitationKeyBytes(encoded: string): Uint8Array {
+  const decoded = Buffer.from(encoded, "base64");
+  if (decoded.byteLength !== INVITATION_KEY_BYTES || decoded.toString("base64") !== encoded) {
+    throw new RuntimeConfigurationError(
+      `${INVITATION_KEY_NAME} must be a base64-encoded 32-byte key.`,
+    );
+  }
+  return decoded;
+}
+
 function required(environment: RuntimeEnvironment, name: string): string {
   const value = environment[name]?.trim();
   if (value === undefined || value === "") {
@@ -44,7 +60,7 @@ function required(environment: RuntimeEnvironment, name: string): string {
   return value;
 }
 
-function runtimeMode(value: string): RemoteRuntimeMode {
+export function runtimeMode(value: string): RemoteRuntimeMode {
   if (value === "staging" || value === "production") return value;
 
   throw new RuntimeConfigurationError(
@@ -120,7 +136,7 @@ function port(value: string | undefined): number {
   return parsed;
 }
 
-function publicBaseUrl(value: string): URL {
+export function publicBaseUrl(value: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(value);
@@ -144,7 +160,7 @@ function publicBaseUrl(value: string): URL {
   return parsed;
 }
 
-function explicitBoolean(value: string | undefined, name: string): boolean {
+export function explicitBoolean(value: string | undefined, name: string): boolean {
   if (value === undefined || value.trim() === "") return false;
   if (value === "true") return true;
   if (value === "false") return false;
@@ -159,7 +175,7 @@ function optional(environment: RuntimeEnvironment, name: string): string | undef
 
 const COACH_REQUEST_TO = "SNACKDAY_COACH_REQUEST_TO";
 
-function coachRequestTo(environment: RuntimeEnvironment): string | undefined {
+export function coachRequestTo(environment: RuntimeEnvironment): string | undefined {
   const value = optional(environment, COACH_REQUEST_TO);
   if (value === undefined) return undefined;
   if (!z.email().safeParse(value).success) {

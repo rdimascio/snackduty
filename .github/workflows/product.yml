@@ -31,6 +31,13 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Run fast checks
         run: bun run check:fast
+      # Wrangler's local runtime needs Node 22 or later; Bun cannot host its dev server.
+      - name: Set up Node for the Worker proof
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prove the Worker locally on Miniflare
+        run: bun run worker:proof
   gate:
     name: Full product gate
     runs-on: macos-15

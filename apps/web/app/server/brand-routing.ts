@@ -27,6 +27,7 @@ import {
 } from "../coach/sitemap";
 import { cspForModules, withContentSecurityPolicy } from "./content-security-policy";
 import { FONT_ROUTE, fontResponse } from "./fonts";
+import type { FontSource } from "./fonts";
 import type { RequestHeaders, Tenant, TenantResolver } from "../tenant/tenant";
 
 export type RequestHandle = (
@@ -40,6 +41,10 @@ export interface BrandPages {
   readonly coachHome: PageDef<"/">;
   /** Without it the article, sitemap and robots paths are a 404 on the coach host. */
   readonly coachArticles?: CoachArticles;
+  /** The Ballplayer `/app` page; without it the page module is imported on its first request. */
+  readonly ballplayerApp?: BallplayerAppPage;
+  /** Without it `/fonts/*` is read from `public/fonts` on disk. */
+  readonly fonts?: FontSource;
 }
 
 const BALLPLAYER_PAGE_PATHS: ReadonlySet<string> = new Set(["/"]);
@@ -136,11 +141,11 @@ function isPlatformPath(path: string): boolean {
   return PLATFORM_PATHS.has(path) || PLATFORM_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
-function brandSite(home: PageDef<"/">): Lesto {
+function brandSite(home: PageDef<"/">, fonts: FontSource): Lesto {
   return lesto()
     .styles("/styles.css")
     .page("/", home)
-    .get(FONT_ROUTE, (c) => fontResponse(c.param("file")));
+    .get(FONT_ROUTE, (c) => fonts(c.param("file")));
 }
 
 async function submitLessonRequest(
@@ -180,10 +185,11 @@ function withCoachArticles(
 
 function coachSite(
   home: PageDef<"/">,
+  fonts: FontSource,
   booking: CoachBooking | undefined,
   articles: CoachArticles | undefined,
 ): Lesto {
-  const site = withCoachArticles(brandSite(home), articles, booking !== undefined);
+  const site = withCoachArticles(brandSite(home, fonts), articles, booking !== undefined);
   if (booking === undefined) return site;
   return site
     .page(COACH_BOOK_PATH, booking.pages.book)
@@ -241,8 +247,9 @@ export function withBrandRoutes(
   coachBooking?: CoachBooking,
   tenants?: TenantResolver,
 ): RequestHandle {
-  const ballplayer = brandSite(pages.ballplayerHome);
-  const coach = coachSite(pages.coachHome, coachBooking, pages.coachArticles);
+  const fonts = pages.fonts ?? fontResponse;
+  const ballplayer = brandSite(pages.ballplayerHome, fonts);
+  const coach = coachSite(pages.coachHome, fonts, coachBooking, pages.coachArticles);
   const bookingOpen = coachBooking !== undefined;
   return async (method, path, options) => {
     if (isBallplayerInternalPath(path)) return notFound;
@@ -265,12 +272,12 @@ export function withBrandRoutes(
   };
 }
 
-const BALLPLAYER_APP_MODULE = new URL("../ballplayer/app-page.tsx", import.meta.url).href;
-
 let ballplayerAppModule: Promise<BallplayerAppModule> | undefined;
 
 function loadBallplayerApp(): Promise<BallplayerAppModule> {
-  ballplayerAppModule ??= import(BALLPLAYER_APP_MODULE) as Promise<BallplayerAppModule>;
+  ballplayerAppModule ??= import(
+    new URL("../ballplayer/app-page.tsx", import.meta.url).href
+  ) as Promise<BallplayerAppModule>;
   return ballplayerAppModule;
 }
 
@@ -302,7 +309,7 @@ export function routeBrands(
 ): Lesto {
   if (routedApps.has(app)) return app;
   routedApps.add(app);
-  app.page(BALLPLAYER_APP_PAGE_PATH, ballplayerAppPage);
+  app.page(BALLPLAYER_APP_PAGE_PATH, pages.ballplayerApp ?? ballplayerAppPage);
   app.handle = withBrandRoutes(app.handle.bind(app), pages, coachBooking, tenants);
   return app;
 }

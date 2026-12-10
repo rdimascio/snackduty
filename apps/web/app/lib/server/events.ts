@@ -58,6 +58,7 @@ import { z } from "zod";
 
 import type { SessionService as Sessions } from "./application-contracts";
 import { abortUnless, EvidenceChangedError, proofGuard, runGuardedBatch } from "./authorization";
+import { readInChunks } from "./chunked-read";
 import type { EvidenceProof, SqlGuard } from "./authorization";
 import { activeApplicationActor } from "./coordination-actor";
 import type {
@@ -1157,11 +1158,13 @@ export async function attendanceCountsByOccurrence(
   );
   if (occurrenceIds.length === 0) return counts;
 
-  const rows = await db
-    .select()
-    .from(eventAttendance)
-    .where(inList(eventAttendance.occurrenceId, [...occurrenceIds]))
-    .all();
+  const rows = await readInChunks(occurrenceIds, (chunk) =>
+    db
+      .select()
+      .from(eventAttendance)
+      .where(inList(eventAttendance.occurrenceId, [...chunk]))
+      .all(),
+  );
   for (const row of rows) {
     const bucket = counts.get(row.occurrenceId);
     if (bucket !== undefined) addAttendance(bucket, row.status);
@@ -1216,19 +1219,17 @@ export async function loadTeamEvents(db: Db, scope: TeamScope, personId: string)
   );
   if (seriesRows.length === 0) return [];
 
-  const occurrenceRows = await db
-    .select()
-    .from(eventOccurrences)
-    .where(
-      and(
-        eq(eventOccurrences.teamId, teamId),
-        inList(
-          eventOccurrences.seriesId,
-          seriesRows.map((row) => row.id),
-        ),
-      ),
-    )
-    .all();
+  const occurrenceRows = await readInChunks(
+    seriesRows.map((row) => row.id),
+    (chunk) =>
+      db
+        .select()
+        .from(eventOccurrences)
+        .where(
+          and(eq(eventOccurrences.teamId, teamId), inList(eventOccurrences.seriesId, [...chunk])),
+        )
+        .all(),
+  );
   occurrenceRows.sort(
     (left, right) =>
       left.localDate.localeCompare(right.localDate) || left.id.localeCompare(right.id),
@@ -1268,19 +1269,17 @@ export async function loadSeasonEvents(db: Db, teamId: string, seasonId: string)
   );
   if (seriesRows.length === 0) return [];
 
-  const occurrenceRows = await db
-    .select()
-    .from(eventOccurrences)
-    .where(
-      and(
-        eq(eventOccurrences.teamId, teamId),
-        inList(
-          eventOccurrences.seriesId,
-          seriesRows.map((row) => row.id),
-        ),
-      ),
-    )
-    .all();
+  const occurrenceRows = await readInChunks(
+    seriesRows.map((row) => row.id),
+    (chunk) =>
+      db
+        .select()
+        .from(eventOccurrences)
+        .where(
+          and(eq(eventOccurrences.teamId, teamId), inList(eventOccurrences.seriesId, [...chunk])),
+        )
+        .all(),
+  );
   occurrenceRows.sort(
     (left, right) =>
       left.localDate.localeCompare(right.localDate) || left.id.localeCompare(right.id),
