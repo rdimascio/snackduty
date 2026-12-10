@@ -7,7 +7,7 @@ import { appServices } from "../../lib/server/app-services";
 import { authenticatedAdult } from "../../lib/server/identity";
 import { listAccessibleTeams, loadRoster } from "../../lib/server/team-reads";
 import type { RosterEntry } from "../../lib/server/team-reads";
-import { LessonOfTheWeekCard } from "../../lessons/lesson-card";
+import { LessonPathCard } from "../../lessons/lesson-card";
 import type { LessonCardProps } from "../../lessons/lesson-card";
 import { lessonServicesFrom, loadLessonCard } from "../../lessons/lessons";
 import { ageOn, localDateIn } from "../../roster/age";
@@ -251,7 +251,7 @@ function TeamOverview({
       </div>
       {lesson === undefined ? null : (
         <div className="mt-8">
-          <LessonOfTheWeekCard {...lesson} />
+          <LessonPathCard {...lesson} />
         </div>
       )}
       {playerCards === undefined ? null : (

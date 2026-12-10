@@ -1,8 +1,8 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 
-import { CHILDREN, FALCONS, mainText, persona } from "./support/pages";
+import { CHILDREN, FALCONS, main, mainText, persona } from "./support/pages";
 import { cardWriteRows, correctAnswer, lessonAnswersPath } from "./support/lessons";
-import { FIXTURE_LESSON } from "./support/reel-fixture";
+import { FIXTURE_LESSON, SECOND_FIXTURE_LESSON } from "./support/reel-fixture";
 import { useScenario } from "./support/scenario";
 import { asRole, refused } from "./support/session";
 import type { Role } from "./support/session";
@@ -11,7 +11,8 @@ setDefaultTimeout(90_000);
 
 const ANSWERS = lessonAnswersPath(FALCONS.teamId);
 const CURRENT_LESSON = `/api/teams/${FALCONS.teamId}/lessons/current`;
-const FIXTURE_TITLE = "E2E Ready Position";
+const FIXTURE_TITLE = FIXTURE_LESSON.title;
+const PATH_LESSONS = [FIXTURE_LESSON, SECOND_FIXTURE_LESSON] as const;
 
 interface RefusalCase {
   readonly role: Role;
@@ -92,32 +93,100 @@ const REFUSALS: readonly RefusalCase[] = [
 describe("lesson answers: the production card write refuses every adult who is not the child's guardian", () => {
   const scenario = useScenario();
 
-  test("the Falcons lesson of the week is the local fixture lesson", async () => {
+  test("the Falcons lesson path is both local fixture lessons in episode order", async () => {
     await asRole(scenario(), "parent", async (session) => {
       const reply = await session.api("GET", CURRENT_LESSON);
       expect(reply.status).toBe(200);
       expect(reply.body).toMatchObject({
-        lesson: { seriesId: FIXTURE_LESSON.seriesId, slug: FIXTURE_LESSON.slug },
+        lessons: PATH_LESSONS.map((lesson) => ({ seriesId: lesson.seriesId, slug: lesson.slug })),
       });
     });
   });
 
-  for (const refusal of REFUSALS) {
-    test(`${refusal.role}: ${refusal.who} answers correctly for ${refusal.child} and gets ${refusal.status} with no lesson answer and no skill event`, async () => {
-      const before = cardWriteRows(scenario(), refusal.participantId);
-      await asRole(scenario(), refusal.role, async (session) => {
-        const reply = await refused(
-          session,
-          "POST",
-          ANSWERS,
-          correctAnswer(refusal.participantId),
-          [refusal.status],
-        );
-        expect(reply.body).toEqual({ error: refusal.error });
+  for (const lesson of PATH_LESSONS) {
+    for (const refusal of REFUSALS) {
+      test(`${refusal.role}: ${refusal.who} answers ${lesson.slug} correctly for ${refusal.child} and gets ${refusal.status} with no lesson answer and no skill event`, async () => {
+        const before = cardWriteRows(scenario(), refusal.participantId);
+        await asRole(scenario(), refusal.role, async (session) => {
+          const reply = await refused(
+            session,
+            "POST",
+            ANSWERS,
+            correctAnswer(refusal.participantId, lesson),
+            [refusal.status],
+          );
+          expect(reply.body).toEqual({ error: refusal.error });
+        });
+        expect(cardWriteRows(scenario(), refusal.participantId)).toEqual(before);
       });
-      expect(cardWriteRows(scenario(), refusal.participantId)).toEqual(before);
-    });
+    }
   }
+});
+
+describe("lesson answers: a guardian works through the lesson path in the browser (parent)", () => {
+  const scenario = useScenario();
+
+  test("finishing the first lesson opens the second, and both stay done after a reload", async () => {
+    await asRole(scenario(), "parent", async (session) => {
+      await session.open("/app");
+      const card = main(session.page).locator('section[aria-label="Lessons"]');
+      const steps = card.locator('ol[aria-label="Lesson path"] > li');
+      await card.getByText("Up next").waitFor();
+      expect(await steps.allInnerTexts()).toEqual([
+        expect.stringContaining("Up next"),
+        expect.stringContaining("Locked"),
+      ]);
+
+      const answerFirst = session.page.waitForResponse((response) =>
+        response.url().endsWith(ANSWERS),
+      );
+      await card
+        .locator('ol[aria-label="Lesson questions"] > li')
+        .filter({ hasText: "Where are your hands in ready position?" })
+        .getByRole("button", { name: "Out in front, glove open" })
+        .click();
+      expect((await answerFirst).status()).toBe(200);
+      const answerSecond = session.page.waitForResponse((response) =>
+        response.url().endsWith(ANSWERS),
+      );
+      await card
+        .locator('ol[aria-label="Lesson questions"] > li')
+        .filter({ hasText: "What do you watch as the pitch comes in?" })
+        .getByRole("button", { name: "The ball" })
+        .click();
+      expect((await answerSecond).status()).toBe(200);
+
+      await steps.nth(1).getByText("Up next").waitFor();
+      await steps.nth(1).getByRole("button").click();
+      const answerThird = session.page.waitForResponse((response) =>
+        response.url().endsWith(ANSWERS),
+      );
+      await card.getByRole("button", { name: "First base" }).click();
+      expect((await answerThird).status()).toBe(200);
+      await card.getByText("Yes, run to first.").waitFor();
+
+      await session.open("/app");
+      await card.getByText("Done").first().waitFor();
+      expect(await steps.allInnerTexts()).toEqual([
+        expect.stringContaining("Done"),
+        expect.stringContaining("Done"),
+      ]);
+    });
+
+    expect(
+      cardWriteRows(scenario(), CHILDREN.avery.participantId).answers.map((row) => [
+        row.episode_slug,
+        row.quiz_id,
+        row.outcome,
+      ]),
+    ).toEqual(
+      expect.arrayContaining([
+        [FIXTURE_LESSON.slug, FIXTURE_LESSON.quizId, "correct"],
+        [FIXTURE_LESSON.slug, "e2e-eyes-check", "correct"],
+        [SECOND_FIXTURE_LESSON.slug, SECOND_FIXTURE_LESSON.quizId, "correct"],
+      ]),
+    );
+  });
 });
 
 describe("lesson answers: a guardian answers for their own child (parent)", () => {

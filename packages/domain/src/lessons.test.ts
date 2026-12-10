@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   accountSchema,
+  isSameEpisode,
+  lessonAnswerInputSchema,
+  lessonPath,
   membershipSchema,
   PILOT_AGE_BAND,
   publicLesson,
@@ -128,6 +131,64 @@ describe("season lesson age band", () => {
     expect(seasonSchema.parse({ ...season, lessonAgeBand: { min: 8, max: 10 } })).toMatchObject({
       lessonAgeBand: { min: 8, max: 10 },
     });
+  });
+});
+
+function pathLesson(slug: string, number: number, ages = { min: 5, max: 7 }): Lesson {
+  return {
+    seriesId: "blooper",
+    seriesTitle: "Blooper",
+    slug,
+    number,
+    title: slug,
+    ages,
+    pageUrl: `https://example.com/${slug}`,
+    posterUrl: `https://example.com/${slug}.jpg`,
+    durationSeconds: 90,
+    quiz: [
+      {
+        id: `${slug}-check`,
+        prompt: "Ready?",
+        choices: ["Yes", "No"],
+        answer: 0,
+        feedback: { correct: "Yes", wrong: "Not quite" },
+      },
+    ],
+  };
+}
+
+describe("lesson path", () => {
+  it("lists every lesson the band allows in episode order, whatever order the catalog gave", () => {
+    const lessons = [
+      pathLesson("third", 3),
+      pathLesson("first", 1),
+      pathLesson("older", 4, { min: 9, max: 12 }),
+      pathLesson("second", 2),
+    ];
+    expect(lessonPath(lessons, PILOT_AGE_BAND).map((lesson) => lesson.slug)).toEqual([
+      "first",
+      "second",
+      "third",
+    ]);
+    expect(lessonPath(lessons, { min: 9, max: 12 }).map((lesson) => lesson.slug)).toEqual([
+      "older",
+    ]);
+  });
+
+  it("matches an answer to its episode by series and slug", () => {
+    const lesson = pathLesson("first", 1);
+    expect(isSameEpisode(lesson, { seriesId: "blooper", episodeSlug: "first" })).toBe(true);
+    expect(isSameEpisode(lesson, { seriesId: "blooper", episodeSlug: "second" })).toBe(false);
+    expect(isSameEpisode(lesson, { seriesId: "other", episodeSlug: "first" })).toBe(false);
+  });
+
+  it("refuses an answer that does not name its episode", () => {
+    const answer = { participantId: "participant_a", quizId: "first-check", answer: 0 };
+    expect(lessonAnswerInputSchema.safeParse(answer).success).toBe(false);
+    expect(
+      lessonAnswerInputSchema.safeParse({ ...answer, seriesId: "blooper", episodeSlug: "first" })
+        .success,
+    ).toBe(true);
   });
 });
 

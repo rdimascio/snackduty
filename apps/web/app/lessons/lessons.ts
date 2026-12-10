@@ -14,14 +14,15 @@ import type { MigrationEntry } from "@lesto/migrate";
 import type { Context, Lesto } from "@lesto/web";
 import {
   evaluatePolicy,
+  isSameEpisode,
   lessonAnswerInputSchema,
   lessonAnswerRecordSchema,
   lessonCompleted,
   lessonOutcomeFor,
   lessonOutcomeSchema,
+  lessonPath,
   publicLesson,
   resolveLessonAgeBand,
-  selectLessonOfTheWeek,
 } from "@snackday/domain";
 import type {
   Lesson,
@@ -41,6 +42,7 @@ import {
   runGuardedBatch,
 } from "../lib/server/authorization";
 import type { EvidenceProof, SqlGuard } from "../lib/server/authorization";
+import { readInChunks } from "../lib/server/chunked-read";
 import { isValidTimeZone } from "../lib/server/event-time";
 import { EVIDENCE_CHANGED, guardedOrChanged, retryGuardedWrite } from "../lib/server/guarded-retry";
 import { authenticatedAdult, people } from "../lib/server/identity";
@@ -61,11 +63,12 @@ export interface LessonProgress {
   readonly answers: readonly LessonProgressAnswer[];
 }
 
+export type PathLesson = PublicLesson & { readonly completedParticipants?: number };
+
 export interface LessonCardData {
   readonly teamId: string;
-  readonly lesson: PublicLesson;
+  readonly lessons: readonly PathLesson[];
   readonly progress: readonly LessonProgress[];
-  readonly completedParticipants?: number;
 }
 
 export const lessonAnswers = defineTable("lesson_answers", {
@@ -158,28 +161,26 @@ export function seasonTimeZone(season: { readonly timeZone: string } | undefined
   return season !== undefined && isValidTimeZone(season.timeZone) ? season.timeZone : "UTC";
 }
 
-interface CurrentTeamLesson {
-  readonly lesson: Lesson;
+interface TeamLessonPath {
+  readonly path: readonly Lesson[];
   readonly timeZone: string;
   readonly activeSeasons: readonly SeasonRow[];
 }
 
-async function currentTeamLesson(
-  services: LessonServices,
+async function teamLessonPath(
   lessons: readonly Lesson[],
   tx: Db,
   teamId: string,
-): Promise<CurrentTeamLesson | undefined> {
+): Promise<TeamLessonPath | undefined> {
   const active = await activeSeasons(tx, teamId);
   const [season] = active;
-  const timeZone = seasonTimeZone(season);
-  const lesson = selectLessonOfTheWeek(
+  const path = lessonPath(
     lessons,
     resolveLessonAgeBand(season === undefined ? undefined : seasonLessonAgeBand(season)),
-    services.clock(),
-    timeZone,
   );
-  return lesson === undefined ? undefined : { lesson, timeZone, activeSeasons: active };
+  return path.length === 0
+    ? undefined
+    : { path, timeZone: seasonTimeZone(season), activeSeasons: active };
 }
 
 /** No active season of the team outside `ids`. */
@@ -193,8 +194,8 @@ function noOtherActiveSeason(teamId: string, ids: readonly string[]): SqlGuard {
 }
 
 /**
- * Holds while the team's active seasons are exactly the rows the lesson was
- * chosen from, with the same start dates, and the current one keeps its band
+ * Holds while the team's active seasons are exactly the rows the lesson path was
+ * built from, with the same start dates, and the current one keeps its band
  * and time zone. It compares no ids by order, so it agrees with the JS sort
  * on every database collation.
  */
@@ -357,12 +358,13 @@ export async function teamParticipantIds(tx: Db, teamId: string): Promise<string
       rows.flatMap((row) => (row.memberParticipantId === null ? [] : [row.memberParticipantId])),
     ),
   ];
-  if (ids.length === 0) return [];
-  const active = await tx
-    .select()
-    .from(participants)
-    .where(and(inList(participants.id, ids), eq(participants.status, "active")))
-    .all();
+  const active = await readInChunks(ids, (chunk) =>
+    tx
+      .select()
+      .from(participants)
+      .where(and(inList(participants.id, [...chunk]), eq(participants.status, "active")))
+      .all(),
+  );
   return active.map((row) => row.id).sort();
 }
 
@@ -380,28 +382,26 @@ function projectAnswer(row: LessonAnswerRow): LessonAnswerRecord {
   });
 }
 
-async function episodeAnswers(
+async function pathAnswers(
   tx: Db,
-  lesson: Lesson,
+  path: readonly Lesson[],
   participantIds: readonly string[],
 ): Promise<LessonAnswerRecord[]> {
-  if (participantIds.length === 0) return [];
-  const rows = await tx
-    .select()
-    .from(lessonAnswers)
-    .where(
-      and(
-        eq(lessonAnswers.seriesId, lesson.seriesId),
-        eq(lessonAnswers.episodeSlug, lesson.slug),
-        inList(lessonAnswers.participantId, [...participantIds]),
-      ),
-    )
-    .all();
+  const rows = await readInChunks(participantIds, (chunk) =>
+    tx
+      .select()
+      .from(lessonAnswers)
+      .where(inList(lessonAnswers.participantId, [...chunk]))
+      .all(),
+  );
   return rows
     .map(projectAnswer)
+    .filter((answer) => path.some((lesson) => isSameEpisode(lesson, answer)))
     .sort(
       (left, right) =>
         left.participantId.localeCompare(right.participantId) ||
+        left.seriesId.localeCompare(right.seriesId) ||
+        left.episodeSlug.localeCompare(right.episodeSlug) ||
         left.quizId.localeCompare(right.quizId),
     );
 }
@@ -424,15 +424,15 @@ function feedbackFor(item: LessonQuizItem, outcome: LessonOutcome): string {
   return outcome === "correct" ? item.feedback.correct : item.feedback.wrong;
 }
 
-function withFeedback(lesson: Lesson, answer: LessonAnswerRecord): LessonProgressAnswer[] {
-  const item = lesson.quiz.find((candidate) => candidate.id === answer.quizId);
+function withFeedback(path: readonly Lesson[], answer: LessonAnswerRecord): LessonProgressAnswer[] {
+  const lesson = path.find((candidate) => isSameEpisode(candidate, answer));
+  const item = lesson?.quiz.find((candidate) => candidate.id === answer.quizId);
   return item === undefined ? [] : [{ ...answer, feedback: feedbackFor(item, answer.outcome) }];
 }
 
 export interface TeamLessonView {
-  readonly lesson: PublicLesson;
+  readonly lessons: readonly PathLesson[];
   readonly progress: readonly LessonProgress[];
-  readonly completedParticipants?: number;
 }
 
 export type LessonResult<T> =
@@ -456,12 +456,12 @@ export async function readTeamLesson(
   const { db } = services;
   const access = await teamAccess(db, scope, personId);
   if (access === undefined) return teamNotFound;
-  const current = await currentTeamLesson(services, lessons, db, access.team.id);
-  if (current === undefined) return lessonNotFound;
-  const { lesson } = current;
+  const team = await teamLessonPath(lessons, db, access.team.id);
+  if (team === undefined) return lessonNotFound;
+  const { path } = team;
 
   const roster = await teamParticipantIds(db, access.team.id);
-  const answers = await episodeAnswers(db, lesson, roster);
+  const answers = await pathAnswers(db, path, roster);
   const progress = [];
   for (const participantId of roster) {
     if (await mayManageParticipant(db, personId, scope, participantId)) {
@@ -469,18 +469,25 @@ export async function readTeamLesson(
         participantId,
         answers: answers
           .filter((answer) => answer.participantId === participantId)
-          .flatMap((answer) => withFeedback(lesson, answer)),
+          .flatMap((answer) => withFeedback(path, answer)),
       });
     }
   }
   return {
     ok: true,
     value: {
-      lesson: publicLesson(lesson),
+      lessons: path.map((lesson) => ({
+        ...publicLesson(lesson),
+        ...(access.capabilities.manage
+          ? {
+              completedParticipants: countCompletedParticipants(
+                lesson,
+                answers.filter((answer) => isSameEpisode(lesson, answer)),
+              ),
+            }
+          : {}),
+      })),
       progress,
-      ...(access.capabilities.manage
-        ? { completedParticipants: countCompletedParticipants(lesson, answers) }
-        : {}),
     },
   };
 }
@@ -510,9 +517,10 @@ async function recordLessonAnswerOnce(
   const { db } = services;
   const access = await teamAccess(db, scope, personId);
   if (access === undefined) return teamNotFound;
-  const current = await currentTeamLesson(services, lessons, db, access.team.id);
-  if (current === undefined) return lessonNotFound;
-  const { lesson, timeZone, activeSeasons: seasonsRead } = current;
+  const team = await teamLessonPath(lessons, db, access.team.id);
+  const lesson = team?.path.find((candidate) => isSameEpisode(candidate, input));
+  if (team === undefined || lesson === undefined) return lessonNotFound;
+  const { timeZone, activeSeasons: seasonsRead } = team;
   const item = lesson.quiz.find((candidate) => candidate.id === input.quizId);
   if (item === undefined) return { ok: false, status: 404, error: "quiz item not found" };
   if (input.answer >= item.choices.length) {
@@ -581,8 +589,8 @@ async function recordLessonAnswerOnce(
 }
 
 /**
- * Record one answer on a guarded batch. When the evidence or the current
- * season changes before the batch, authenticate again and retry once on
+ * Record one answer on a guarded batch, for the episode the input names in
+ * the team's lesson path. When the evidence or the current season changes before the batch, authenticate again and retry once on
  * fresh reads; a second change answers the team 404.
  */
 export async function recordLessonAnswer(
@@ -644,10 +652,8 @@ export async function loadLessonCard(
   try {
     const outcome = await readTeamLesson(services, personId, scope);
     if (!outcome.ok) return undefined;
-    const { lesson, progress, completedParticipants } = outcome.value;
-    return completedParticipants === undefined
-      ? { teamId, lesson, progress }
-      : { teamId, lesson, progress, completedParticipants };
+    const { lessons, progress } = outcome.value;
+    return { teamId, lessons, progress };
   } catch {
     console.warn(JSON.stringify({ level: "warn", event: "lessons.card_unavailable" }));
     return undefined;

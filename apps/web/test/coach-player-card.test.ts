@@ -287,6 +287,8 @@ describe("coach read-only player card", () => {
 
     const answered = await post(ownerCookie, `/api/teams/${teamId}/lessons/current/answers`, {
       participantId: casey,
+      seriesId: episode.lesson.seriesId,
+      episodeSlug: episode.lesson.slug,
       quizId: first.id,
       answer: first.answer,
     });
@@ -450,6 +452,8 @@ describe("development skill event seed route", () => {
   ) {
     return post(cookie, `/api/teams/${teamId}/lessons/current/answers`, {
       participantId,
+      seriesId: episode.lesson.seriesId,
+      episodeSlug: episode.lesson.slug,
       quizId: quiz.id,
       answer: quiz.answer,
     });

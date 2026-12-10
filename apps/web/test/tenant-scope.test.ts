@@ -424,7 +424,13 @@ const ROUTE_CASES: ReadonlyMap<string, RouteCase> = new Map<string, RouteCase>([
     "POST /api/teams/:teamId/lessons/current/answers",
     {
       path: (f) => `${team(f)}/lessons/current/answers`,
-      body: (f) => ({ participantId: f.participantId, quizId: "first-question", answer: 0 }),
+      body: (f) => ({
+        participantId: f.participantId,
+        seriesId: "first-series",
+        episodeSlug: "first-episode",
+        quizId: "first-question",
+        answer: 0,
+      }),
       missing: TEAM_NOT_FOUND,
     },
   ],

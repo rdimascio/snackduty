@@ -12,11 +12,22 @@ export const FIXTURE_POSTER_FILE = fileURLToPath(
   new URL("./fixtures/lesson-poster.png", import.meta.url),
 );
 
+export const SECOND_FIXTURE_MANIFEST_URL = `${LEARN_ORIGIN}/e2e/second-fixture-episode.json`;
+
 export const FIXTURE_LESSON = {
   seriesId: "e2e-fixture-series",
   slug: "e2e-ready-position",
+  title: "E2E Ready Position",
   quizId: "e2e-ready-check",
   correctAnswer: 1,
+} as const;
+
+export const SECOND_FIXTURE_LESSON = {
+  seriesId: FIXTURE_LESSON.seriesId,
+  slug: "e2e-run-to-first",
+  title: "E2E Run to First",
+  quizId: "e2e-run-check",
+  correctAnswer: 0,
 } as const;
 
 const FIXTURE_EPISODE = {
@@ -29,7 +40,7 @@ const FIXTURE_EPISODE = {
   episode: {
     slug: FIXTURE_LESSON.slug,
     number: 1,
-    title: "E2E Ready Position",
+    title: FIXTURE_LESSON.title,
     blurb: "A deterministic lesson for the browser suite.",
     ages: { min: 2, max: 18 },
     version: "v1",
@@ -64,6 +75,30 @@ const FIXTURE_EPISODE = {
   publishedAt: "2026-01-05T00:00:00.000Z",
 } as const;
 
+const SECOND_FIXTURE_EPISODE = {
+  ...FIXTURE_EPISODE,
+  episode: {
+    ...FIXTURE_EPISODE.episode,
+    slug: SECOND_FIXTURE_LESSON.slug,
+    number: 2,
+    title: SECOND_FIXTURE_LESSON.title,
+    blurb: "A second deterministic lesson for the course path.",
+    page: `${LEARN_ORIGIN}/e2e/run-to-first/`,
+  },
+  skills: ["run-to-first"],
+  quiz: [
+    {
+      id: SECOND_FIXTURE_LESSON.quizId,
+      prompt: "You hit the ball. Where do you run?",
+      choices: ["First base", "Third base"],
+      answer: SECOND_FIXTURE_LESSON.correctAnswer,
+      feedback: { correct: "Yes, run to first.", wrong: "Try again: first base." },
+      skill: "run-to-first",
+    },
+  ],
+  transcript: [{ who: "Coach", text: "Drop the bat and run to first." }],
+} as const;
+
 const FIXTURE_CATALOG = {
   schema: REEL_CATALOG_CONTRACT,
   episodes: [
@@ -73,12 +108,19 @@ const FIXTURE_CATALOG = {
       title: FIXTURE_EPISODE.episode.title,
       manifest: FIXTURE_MANIFEST_URL,
     },
+    {
+      slug: SECOND_FIXTURE_EPISODE.episode.slug,
+      number: SECOND_FIXTURE_EPISODE.episode.number,
+      title: SECOND_FIXTURE_EPISODE.episode.title,
+      manifest: SECOND_FIXTURE_MANIFEST_URL,
+    },
   ],
 } as const;
 
 export const FIXTURE_JSON: Readonly<Record<string, unknown>> = {
   [REEL_CATALOG_URL]: FIXTURE_CATALOG,
   [FIXTURE_MANIFEST_URL]: FIXTURE_EPISODE,
+  [SECOND_FIXTURE_MANIFEST_URL]: SECOND_FIXTURE_EPISODE,
 };
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);

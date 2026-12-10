@@ -263,6 +263,8 @@ describe("lesson answers on one guarded batch", () => {
   const answerCorrectly = (fixture: Fixture) =>
     post(fixture.guardianCookie, answerPath(fixture), {
       participantId: fixture.casey,
+      seriesId: episode.lesson.seriesId,
+      episodeSlug: episode.lesson.slug,
       quizId: quizItem.id,
       answer: quizItem.answer,
     });

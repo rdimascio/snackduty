@@ -1,4 +1,4 @@
-import { FIXTURE_LESSON } from "./reel-fixture";
+import { FIXTURE_LESSON, SECOND_FIXTURE_LESSON } from "./reel-fixture";
 import type { Scenario } from "./scenario";
 
 export interface LessonAnswerRow {
@@ -25,11 +25,16 @@ export function lessonAnswersPath(teamId: string): string {
   return `/api/teams/${teamId}/lessons/current/answers`;
 }
 
-export function correctAnswer(participantId: string) {
+export function correctAnswer(
+  participantId: string,
+  lesson: typeof FIXTURE_LESSON | typeof SECOND_FIXTURE_LESSON = FIXTURE_LESSON,
+) {
   return {
     participantId,
-    quizId: FIXTURE_LESSON.quizId,
-    answer: FIXTURE_LESSON.correctAnswer,
+    seriesId: lesson.seriesId,
+    episodeSlug: lesson.slug,
+    quizId: lesson.quizId,
+    answer: lesson.correctAnswer,
   };
 }
 
