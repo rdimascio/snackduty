@@ -4,12 +4,12 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
 import { failureMessage } from "../app/schedule/schedule-actions";
 import { batchInterference } from "./support/batch-interference";
+import { D1_BOUND_PARAMETER_LIMIT, d1ParameterLimit } from "./support/d1-parameter-limit";
 
 process.env.LESTO_DB = ":memory:";
 process.env.SNACKDAY_DEV_SIGN_IN = "true";
 
 const NOW = Date.parse("2029-01-10T12:00:00.000Z");
-const D1_BOUND_PARAMETER_LIMIT = 100;
 const MAX_SERIES_OCCURRENCES = 200;
 const OCCURRENCE_CHECKS_PER_STATEMENT = 15;
 const CREATE_STATEMENTS = 1 + MAX_SERIES_OCCURRENCES + 1;
@@ -44,7 +44,7 @@ const [{ default: config, services }, { DEV_PERSONAS, ensureDevelopmentPersona }
     import("./support/application").then((module) =>
       module.testApplication(() => NOW, {
         wrapSql: (sql) => {
-          interference = batchInterference(recordParameters(sql));
+          interference = batchInterference(recordParameters(d1ParameterLimit(sql)));
           return interference.sql;
         },
       }),
@@ -561,6 +561,36 @@ describe("D1's bound parameter limit", () => {
     expect(largestStatement).toBeGreaterThan(0);
     expect(largestStatement).toBeLessThan(D1_BOUND_PARAMETER_LIMIT);
     expect(batchSizes).toEqual([CREATE_STATEMENTS, EDIT_STATEMENTS]);
+  });
+
+  it("lists a 200-occurrence series through the team and season reads", async () => {
+    const fixture = await buildFixture();
+    const created = await create(fixture, fixture.ownerCookie, {
+      title: "Camp",
+      kind: "practice",
+      schedule: {
+        timeZone: "UTC",
+        localTime: "09:00",
+        durationMinutes: 90,
+        frequency: "weekly",
+        byWeekday: ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
+        startDate: "2029-02-01",
+        untilDate: "2029-08-19",
+      },
+    });
+    expect(created.status).toBe(201);
+
+    for (const path of [
+      `/api/teams/${fixture.teamId}/events`,
+      `/api/teams/${fixture.teamId}/seasons/${fixture.seasonId}/events`,
+    ]) {
+      const listed = await app.handle("GET", path, {
+        headers: { ...sameOrigin, cookie: fixture.ownerCookie },
+      });
+      expect(listed.status).toBe(200);
+      const { events } = json(listed) as { events: { occurrences: unknown[] }[] };
+      expect(events.map((event) => event.occurrences.length)).toEqual([MAX_SERIES_OCCURRENCES]);
+    }
   });
 
   it("keeps machine-cancelled rows, which carry a reason, under 100 parameters per statement", async () => {
