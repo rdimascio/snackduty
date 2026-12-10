@@ -2,6 +2,8 @@ import type { AssetFetcher, D1Database } from "@lesto/cloudflare";
 import type { SqlDatabase } from "@lesto/db";
 import { openSqlite } from "@lesto/runtime";
 
+import { staticLessonCatalog } from "../../app/lessons/catalog";
+import type { LessonCatalog } from "../../app/lessons/catalog";
 import type { CloudflareEmailMessage } from "../../app/lib/server/cloudflare-email";
 import type { RateLimitBinding, WorkerEnv } from "../../edge/config";
 import { migrateWorkerDatabase } from "../../edge/migrate";
@@ -53,6 +55,7 @@ export interface EdgeFixtureOptions {
   readonly bookingLimit?: number;
   /** Wraps the migrated SQLite handle the Worker reads, so a test can fail its reads. */
   readonly wrapSql?: (sql: SqlDatabase) => SqlDatabase;
+  readonly lessonCatalog?: LessonCatalog;
 }
 
 const GENEROUS_LIMIT = 1_000_000;
@@ -84,7 +87,10 @@ export async function openEdgeFixture(options: EdgeFixtureOptions = {}): Promise
     },
   };
   const served = options.wrapSql?.(opened.db) ?? opened.db;
-  const worker = createEdgeWorker({ openSql: () => served });
+  const worker = createEdgeWorker({
+    openSql: () => served,
+    lessonCatalog: options.lessonCatalog ?? staticLessonCatalog([]),
+  });
   return {
     worker,
     env,

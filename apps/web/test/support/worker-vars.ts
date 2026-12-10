@@ -8,6 +8,7 @@ export const TEST_VARS = {
   SNACKDAY_EMAIL_FROM: "team@mail.snackday.test",
   SNACKDAY_COACH_REQUEST_TO: "coach@snackday.test",
   SNACKDAY_UPSTREAM_CREDENTIAL_PATH_LOGGING_SAFE: "false",
+  SNACKDAY_LESSONS: "true",
   SNACKDAY_INVITATION_OUTBOX_KEY: TEST_INVITATION_KEY,
 } as const;
 

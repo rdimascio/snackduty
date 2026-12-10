@@ -48,6 +48,7 @@
     "SNACKDAY_EMAIL_FROM": "replace-before-deploy@example.invalid",
     "SNACKDAY_COACH_REQUEST_TO": "replace-before-deploy@example.invalid",
     "SNACKDAY_UPSTREAM_CREDENTIAL_PATH_LOGGING_SAFE": "false",
+    "SNACKDAY_LESSONS": "true",
   },
   // Invocation logs record each request URL, and a calendar feed or a legacy
   // invite link carries a credential in its path. The app's own access line
