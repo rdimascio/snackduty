@@ -113,7 +113,8 @@ export function reelLessonCatalog(options: {
     if (!catalog.ok) return failed(`lessons.catalog_${catalog.reason}`, now);
     const loaded = await Promise.all(catalog.value.map((url) => manifest(url)));
     const lessons = loaded.filter((lesson): lesson is Lesson => lesson !== undefined);
-    cached = { lessons, expiresAt: now + CATALOG_TTL_MS };
+    const complete = lessons.length === loaded.length;
+    cached = { lessons, expiresAt: now + (complete ? CATALOG_TTL_MS : CATALOG_FAILURE_TTL_MS) };
     return lessons;
   }
 

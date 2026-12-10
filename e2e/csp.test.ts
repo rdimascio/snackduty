@@ -31,7 +31,7 @@ import type { Role, RoleSession } from "./support/session";
 setDefaultTimeout(120_000);
 
 const POSTER_TIMEOUT_MS = 15_000;
-const POSTER_SELECTOR = 'section[aria-label="Lesson of the week"] img';
+const POSTER_SELECTOR = 'section[aria-label="Lessons"] img';
 const REACT_PROGRESSIVE_CHUNK_SIZE = 12_800;
 const LARGE_ROSTER_SIZE = 60;
 const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -103,7 +103,7 @@ async function expectPosterLoaded(page: Page): Promise<void> {
 async function expectOverview(session: RoleSession): Promise<void> {
   await expectPolicy(session, "/app");
   await expectLayoutWrapper(session.page);
-  await main(session.page).locator('section[aria-label="Lesson of the week"]').waitFor();
+  await main(session.page).locator('section[aria-label="Lessons"]').waitFor();
   await main(session.page).locator('section[aria-label="Player card"]').waitFor();
   await expectHydrated(session.page);
   await expectPosterLoaded(session.page);
@@ -247,8 +247,8 @@ describe("csp: the lesson card and its poster", () => {
   test("parent: the overview loads the lesson poster from the media origin and an answer hydrates", async () => {
     await asRole(scenario(), "parent", async (session) => {
       await expectOverview(session);
-      const lesson = main(session.page).locator('section[aria-label="Lesson of the week"]');
-      await lesson.locator('button[type="button"]').first().click();
+      const lesson = main(session.page).locator('section[aria-label="Lessons"]');
+      await lesson.locator('ol[aria-label="Lesson questions"] button').first().click();
       await lesson.locator('button[aria-pressed="true"]').first().waitFor({ timeout: 5_000 });
     });
   });

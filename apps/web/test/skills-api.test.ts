@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { createApp } from "@lesto/kernel";
 import type { App } from "@lesto/kernel";
 import { openSqlite } from "@lesto/runtime";
-import { PILOT_AGE_BAND, selectLessonOfTheWeek } from "@snackday/domain";
 import type { Lesson } from "@snackday/domain";
 import { parseSkillEvents, rate, rulesV0, taxonomyV0 } from "@snackday/skill-engine";
 import { act, createElement } from "react";
@@ -74,7 +73,6 @@ const runToFirstTrailingHyphen = episodeFrom(
 const vendoredLessons = [runToFirst.lesson, strikeOut.lesson];
 
 const MONDAY_2026_10_26_NOON_UTC = Date.UTC(2026, 9, 26, 12);
-const WEEK_MS = 7 * 24 * 60 * 60 * 1_000;
 const TEAM_TIME_ZONE = "America/Los_Angeles";
 const CASEY_BIRTH_DATE = "2020-04-09";
 const LITTLE_LEAGUE_AREAS = [
@@ -266,19 +264,32 @@ async function joinAsSecondAdult(
   return memberCookie;
 }
 
-function selectLessonWeek(target: Lesson): Lesson {
-  for (let week = 0; week < 52; week += 1) {
-    now = MONDAY_2026_10_26_NOON_UTC + week * WEEK_MS;
-    const lesson = selectLessonOfTheWeek(vendoredLessons, PILOT_AGE_BAND, now, TEAM_TIME_ZONE);
-    if (lesson?.slug === target.slug) return lesson;
-  }
-  throw new Error(`No week selects ${target.slug}.`);
+const QUIZ_BUTTONS = 'ol[aria-label="Lesson questions"] button';
+
+function pathEntryOf(lesson: Lesson) {
+  return {
+    seriesId: lesson.seriesId,
+    slug: lesson.slug,
+    number: lesson.number,
+    title: lesson.title,
+    pageUrl: lesson.pageUrl,
+    posterUrl: lesson.posterUrl,
+    durationSeconds: lesson.durationSeconds,
+    quiz: lesson.quiz.map(({ id, prompt, choices }) => ({ id, prompt, choices })),
+  };
 }
 
-function answer(app: App, cookie: string, teamId: string, body: unknown) {
+function episodeForQuizId(quizId: unknown) {
+  const lesson = [...vendoredLessons, runToFirstTrailingHyphen.lesson].find((candidate) =>
+    candidate.quiz.some((item) => item.id === quizId),
+  );
+  return lesson === undefined ? {} : { seriesId: lesson.seriesId, episodeSlug: lesson.slug };
+}
+
+function answer(app: App, cookie: string, teamId: string, body: { quizId?: unknown }) {
   return app.handle("POST", `/api/teams/${teamId}/lessons/current/answers`, {
     headers: { ...sameOrigin, cookie },
-    body,
+    body: { ...episodeForQuizId(body.quizId), ...body },
   });
 }
 
@@ -308,11 +319,10 @@ function wrongChoice(item: Lesson["quiz"][number]): number {
 
 async function guardianFixture(target: SkillTestApplication, lesson: Lesson) {
   const { app } = target;
-  const current = selectLessonWeek(lesson);
   const ownerCookie = await signIn(app);
   const { teamId, casey, rowan } = await seedTeam(app, ownerCookie);
   const guardianCookie = await joinAsSecondAdult(app, ownerCookie, teamId, casey);
-  return { app, ownerCookie, guardianCookie, teamId, casey, rowan, lesson: current };
+  return { app, ownerCookie, guardianCookie, teamId, casey, rowan, lesson };
 }
 
 describe("Reel skill map", () => {
@@ -335,6 +345,30 @@ describe("Reel skill map", () => {
 });
 
 describe("skill events from lesson answers", () => {
+  it("dates the event in UTC and still saves the answer when the season time zone is invalid", async () => {
+    const { app, guardianCookie, teamId, casey, lesson } = await guardianFixture(
+      flagOn,
+      runToFirst.lesson,
+    );
+    const [first] = lesson.quiz;
+    if (first === undefined) throw new Error("Lesson has no quiz.");
+    await flagOn.sql
+      .prepare("UPDATE seasons SET time_zone = ? WHERE team_id = ?")
+      .run(["Mars/Olympus", teamId]);
+
+    const response = await answer(app, guardianCookie, teamId, {
+      participantId: casey,
+      quizId: first.id,
+      answer: first.answer,
+    });
+    expect(response.status).toBe(200);
+    const [row] = await storedEvents(flagOn);
+    if (row === undefined) throw new Error("Event row is missing.");
+    expect(JSON.parse(row.event)).toMatchObject({
+      localDate: new Intl.DateTimeFormat("en-CA", { timeZone: "UTC" }).format(now),
+    });
+  });
+
   it("writes exactly one check_passed event for a first correct answer", async () => {
     const { app, guardianCookie, teamId, casey, lesson } = await guardianFixture(
       flagOn,
@@ -726,7 +760,7 @@ describe("player card on /app", () => {
       await app.handle("GET", "/app", { headers: { cookie: guardianCookie } }),
     );
     expect(html).toContain('aria-label="Player card"');
-    expect(html.indexOf("Lesson of the week")).toBeLessThan(html.indexOf("Player card"));
+    expect(html.indexOf('aria-label="Lessons"')).toBeLessThan(html.indexOf("Player card"));
     expect(html).toContain("Casey Kid");
     expect(html).toContain(`<span class="text-2xl font-black">${card.overall}</span>`);
     expect(html).toContain("Baserunning");
@@ -796,7 +830,7 @@ describe("player card on /app", () => {
     const html = await pageText(
       await app.handle("GET", "/app", { headers: { cookie: ownerCookie } }),
     );
-    expect(html).toContain("Lesson of the week");
+    expect(html).toContain('aria-label="Lessons"');
     const section = html.slice(html.indexOf('aria-label="Player card"'));
     expect(section).toContain("Casey Kid");
     expect(section).toContain("Rowan Kid");
@@ -853,7 +887,7 @@ describe("player card refresh after an answer", () => {
     };
 
     for (const item of lesson.quiz) {
-      const result = await submitLessonAnswer(teamId, casey, item.id, item.answer, post);
+      const result = await submitLessonAnswer(teamId, casey, lesson, item.id, item.answer, post);
       expect(result?.outcome).toBe("correct");
     }
     const urls: string[] = [];
@@ -1008,12 +1042,23 @@ describe("lesson answer island mounted with the live player cards", () => {
       { id: "where-to-run", prompt: "Where do you run?", choices: ["First base", "Third base"] },
     ];
     const post: AnswerPoster = (_url, body) => {
-      const { answer } = body as { answer: number };
+      const { answer, seriesId, episodeSlug } = body as {
+        answer: number;
+        seriesId: string;
+        episodeSlug: string;
+      };
       const outcome = answer === 0 ? "correct" : "try_again";
       return Promise.resolve({
         ok: true,
         json: {
-          answer: { participantId: "participant_casey", quizId: "where-to-run", answer, outcome },
+          answer: {
+            participantId: "participant_casey",
+            seriesId,
+            episodeSlug,
+            quizId: "where-to-run",
+            answer,
+            outcome,
+          },
           feedback: outcome === "correct" ? "Yes!" : "Not quite.",
         },
       });
@@ -1026,14 +1071,14 @@ describe("lesson answer island mounted with the live player cards", () => {
     const answers = await mount(
       createElement(LessonAnswers, {
         teamId: "team_comets",
-        quiz,
+        lessons: [{ ...pathEntryOf(runToFirst.lesson), quiz }],
         players: [{ participantId: "participant_casey", label: "Casey Kid" }],
         answers: [],
         post,
         refreshCard,
       }),
     );
-    const [right, wrong] = answers.querySelectorAll("button");
+    const [right, wrong] = answers.querySelectorAll(QUIZ_BUTTONS);
 
     await click(wrong);
     await settle(() => answers.textContent?.includes("Not quite.") ?? false);
@@ -1086,7 +1131,7 @@ describe("lesson answer island mounted with the live player cards", () => {
     const answers = await mount(
       createElement(LessonAnswers, {
         teamId,
-        quiz: lesson.quiz.map(({ id, prompt, choices }) => ({ id, prompt, choices })),
+        lessons: [pathEntryOf(lesson)],
         players: [{ participantId: casey, label: "Casey Kid" }],
         answers: [],
         post,
@@ -1095,7 +1140,7 @@ describe("lesson answer island mounted with the live player cards", () => {
     );
     expect(cardText(cards, "Casey Kid")).toBe(expectedCardText(caseyBefore));
 
-    const questions = [...answers.querySelectorAll("ol > li")];
+    const questions = [...answers.querySelectorAll('ol[aria-label="Lesson questions"] > li')];
     for (const [index, item] of lesson.quiz.entries()) {
       await click(questions[index]?.querySelectorAll("button")[item.answer]);
       await settle(() => questions[index]?.querySelector('[role="status"]') !== null);

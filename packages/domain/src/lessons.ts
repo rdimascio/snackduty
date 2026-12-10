@@ -64,6 +64,8 @@ export type LessonOutcome = z.infer<typeof lessonOutcomeSchema>;
 
 export const lessonAnswerInputSchema = z.strictObject({
   participantId: z.string().trim().min(1),
+  seriesId: kebabIdSchema,
+  episodeSlug: kebabIdSchema,
   quizId: kebabIdSchema,
   answer: z.number().int().min(0).max(3),
 });
@@ -80,38 +82,12 @@ export const lessonAnswerRecordSchema = z.strictObject({
 });
 export type LessonAnswerRecord = z.infer<typeof lessonAnswerRecordSchema>;
 
-const WEEK_MS = 7 * 24 * 60 * 60 * 1_000;
-const FIRST_ISO_MONDAY_UTC_MS = Date.UTC(1970, 0, 5);
-
-function localCalendarDayUtcMs(instantMs: number, timeZone: string): number {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date(instantMs));
-  const part = (type: "year" | "month" | "day") =>
-    Number(parts.find((candidate) => candidate.type === type)?.value);
-  return Date.UTC(part("year"), part("month") - 1, part("day"));
-}
-
-export function isoWeekIndex(instantMs: number, timeZone = "UTC"): number {
-  return Math.floor(
-    (localCalendarDayUtcMs(instantMs, timeZone) - FIRST_ISO_MONDAY_UTC_MS) / WEEK_MS,
-  );
-}
-
 export function lessonFitsAgeBand(lesson: Pick<Lesson, "ages">, band: AgeBand): boolean {
   return lesson.ages.min <= band.min && lesson.ages.max >= band.max;
 }
 
-export function selectLessonOfTheWeek(
-  lessons: readonly Lesson[],
-  band: AgeBand,
-  instantMs: number,
-  timeZone = "UTC",
-): Lesson | undefined {
-  const eligible = lessons
+export function lessonPath(lessons: readonly Lesson[], band: AgeBand): Lesson[] {
+  return lessons
     .filter((lesson) => lessonFitsAgeBand(lesson, band))
     .toSorted(
       (left, right) =>
@@ -119,9 +95,13 @@ export function selectLessonOfTheWeek(
         left.number - right.number ||
         left.slug.localeCompare(right.slug),
     );
-  if (eligible.length === 0) return undefined;
-  const week = isoWeekIndex(instantMs, timeZone);
-  return eligible[((week % eligible.length) + eligible.length) % eligible.length];
+}
+
+export function isSameEpisode(
+  lesson: Pick<Lesson, "seriesId" | "slug">,
+  episode: Pick<LessonAnswerRecord, "seriesId" | "episodeSlug">,
+): boolean {
+  return lesson.seriesId === episode.seriesId && lesson.slug === episode.episodeSlug;
 }
 
 export function lessonOutcomeFor(item: LessonQuizItem, answer: number): LessonOutcome {

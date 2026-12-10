@@ -5,12 +5,7 @@ import type { Db } from "@lesto/db";
 import { createApp } from "@lesto/kernel";
 import type { App } from "@lesto/kernel";
 import { openSqlite } from "@lesto/runtime";
-import {
-  isoWeekIndex,
-  lessonCompleted,
-  PILOT_AGE_BAND,
-  selectLessonOfTheWeek,
-} from "@snackday/domain";
+import { lessonCompleted, lessonPath, PILOT_AGE_BAND } from "@snackday/domain";
 import type { Lesson } from "@snackday/domain";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -22,12 +17,14 @@ import {
   staticLessonCatalog,
 } from "../app/lessons/catalog";
 import {
+  episodeStates,
   LessonAnswers,
   LessonAnswersShell,
   mergeLessonAnswer,
+  selectedEpisode,
   submitLessonAnswer,
 } from "../app/lessons/lesson-answers";
-import { formatLessonDuration } from "../app/lessons/lesson-card";
+import { formatLessonDuration } from "../app/lessons/lesson-answers";
 import { lessonServices, recordLessonAnswer } from "../app/lessons/lessons";
 import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { parseReelCatalog, parseReelEpisode } from "../app/lessons/reel-contract";
@@ -211,17 +208,41 @@ async function joinAsSecondAdult(
   return memberCookie;
 }
 
+function pilotPath(): Lesson[] {
+  return lessonPath(vendoredLessons, PILOT_AGE_BAND);
+}
+
 function currentLesson(): Lesson {
-  const lesson = selectLessonOfTheWeek(vendoredLessons, PILOT_AGE_BAND, now, TEAM_TIME_ZONE);
+  const [lesson] = pilotPath();
   if (lesson === undefined) throw new Error("A vendored lesson must fit the pilot age band.");
   return lesson;
 }
 
-function answer(app: App, cookie: string, teamId: string, body: unknown) {
+function episodeOf(lesson: Lesson) {
+  return { seriesId: lesson.seriesId, episodeSlug: lesson.slug };
+}
+
+function answer(app: App, cookie: string, teamId: string, body: object, lesson = currentLesson()) {
   return app.handle("POST", `/api/teams/${teamId}/lessons/current/answers`, {
     headers: { ...sameOrigin, cookie },
-    body,
+    body: { ...episodeOf(lesson), ...body },
   });
+}
+
+interface PathView {
+  readonly lessons: (Lesson & { completedParticipants?: number })[];
+  readonly progress: {
+    participantId: string;
+    answers: { episodeSlug: string; quizId: string; outcome: string; feedback: string }[];
+  }[];
+}
+
+async function readPath(app: App, cookie: string, teamId: string): Promise<PathView> {
+  const read = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
+    headers: { cookie },
+  });
+  expect(read.status).toBe(200);
+  return json(read) as PathView;
 }
 
 describe("Reel episode parser", () => {
@@ -314,55 +335,69 @@ describe("Reel episode parser", () => {
     ).toHaveLength(1);
     expect(requested.filter((url) => url.endsWith("episodes.json"))).toHaveLength(2);
   });
+
+  it("retries a load that dropped a manifest after the failure TTL, not the full five minutes", async () => {
+    let runToFirstUp = false;
+    const runToFirstUrl =
+      "https://media.dimasciobaseball.com/episodes/run-to-first/v1/episode.json";
+    const responses = new Map<string, unknown>([
+      ["https://learn.dimasciobaseball.com/episodes.json", vendored("catalog.json")],
+      [
+        "https://media.dimasciobaseball.com/episodes/its-ok-to-strike-out/v1/episode.json",
+        vendored("its-ok-to-strike-out.v1.episode.json"),
+      ],
+      [runToFirstUrl, vendored("run-to-first.v1.episode.json")],
+    ]);
+    const catalog = reelLessonCatalog({
+      clock,
+      fetchJson: (url) =>
+        url === runToFirstUrl && !runToFirstUp
+          ? Promise.reject(new Error("Manifest is down."))
+          : Promise.resolve(responses.get(url)),
+    });
+
+    expect((await catalog.load()).map((lesson) => lesson.slug)).toEqual(["its-ok-to-strike-out"]);
+    runToFirstUp = true;
+    now += CATALOG_FAILURE_TTL_MS - 1;
+    expect(await catalog.load()).toHaveLength(1);
+    now += 2;
+    expect((await catalog.load()).map((lesson) => lesson.slug)).toEqual(
+      expect.arrayContaining(["its-ok-to-strike-out", "run-to-first"]),
+    );
+  });
 });
 
-describe("lesson of the week selection", () => {
-  it("counts ISO weeks from Monday", () => {
-    expect(isoWeekIndex(Date.UTC(1970, 0, 5))).toBe(0);
-    expect(isoWeekIndex(Date.UTC(1970, 0, 11, 23, 59))).toBe(0);
-    expect(isoWeekIndex(Date.UTC(1970, 0, 12))).toBe(1);
-    expect(isoWeekIndex(Date.UTC(1970, 0, 4))).toBe(-1);
+describe("lesson path", () => {
+  it("lists both vendored episodes in episode order, whatever order the catalog gave", () => {
+    expect(pilotPath().map((lesson) => lesson.slug)).toEqual([
+      "its-ok-to-strike-out",
+      "run-to-first",
+    ]);
+    expect(
+      lessonPath([...vendoredLessons].reverse(), PILOT_AGE_BAND).map((lesson) => lesson.slug),
+    ).toEqual(["its-ok-to-strike-out", "run-to-first"]);
   });
 
-  it("keeps one lesson for a whole week and rotates every Monday", () => {
-    const monday = MONDAY_2026_10_26_NOON_UTC;
-    const pick = (instant: number) =>
-      selectLessonOfTheWeek(vendoredLessons, PILOT_AGE_BAND, instant, "UTC")?.slug;
-
-    const thisWeek = pick(monday);
-    for (let day = 1; day < 7; day += 1) expect(pick(monday + day * DAY_MS)).toBe(thisWeek);
-    const nextWeek = pick(monday + 7 * DAY_MS);
-    expect(nextWeek).not.toBe(thisWeek);
-    expect(pick(monday + 14 * DAY_MS)).toBe(thisWeek);
-    expect(new Set([thisWeek, nextWeek])).toEqual(
-      new Set(["its-ok-to-strike-out", "run-to-first"]),
-    );
-  });
-
-  it("is independent of catalog order", () => {
-    const forward = selectLessonOfTheWeek(vendoredLessons, PILOT_AGE_BAND, now);
-    const reversed = selectLessonOfTheWeek([...vendoredLessons].reverse(), PILOT_AGE_BAND, now);
-    expect(forward?.slug).toBe(reversed?.slug);
-  });
-
-  it("rolls the week over at the team's local Monday", () => {
-    const sundayNightInLosAngeles = Date.UTC(2026, 10, 2, 7, 30);
-    expect(isoWeekIndex(sundayNightInLosAngeles, "UTC")).toBe(
-      isoWeekIndex(sundayNightInLosAngeles, TEAM_TIME_ZONE) + 1,
-    );
-  });
-
-  it("only picks episodes whose age range covers the team's band", () => {
-    const olderOnly = { ...strikeOut, slug: "older-only", ages: { min: 8, max: 12 } };
-    for (let week = 0; week < 4; week += 1) {
-      const pick = selectLessonOfTheWeek(
-        [olderOnly, runToFirst],
-        PILOT_AGE_BAND,
-        MONDAY_2026_10_26_NOON_UTC + week * 7 * DAY_MS,
-      );
-      expect(pick?.slug).toBe("run-to-first");
+  it("serves the same path through the app all week and every week", async () => {
+    const { app } = flagOn;
+    const cookie = await signIn(app);
+    const { teamId } = await seedTeam(app, cookie);
+    for (const offset of [0, 3 * DAY_MS, 7 * DAY_MS, 14 * DAY_MS]) {
+      now = MONDAY_2026_10_26_NOON_UTC + offset;
+      const fresh = await signIn(app);
+      expect((await readPath(app, fresh, teamId)).lessons.map((lesson) => lesson.slug)).toEqual([
+        "its-ok-to-strike-out",
+        "run-to-first",
+      ]);
     }
-    expect(selectLessonOfTheWeek([olderOnly], PILOT_AGE_BAND, now)).toBeUndefined();
+  });
+
+  it("only lists episodes whose age range covers the team's band", () => {
+    const olderOnly = { ...strikeOut, slug: "older-only", ages: { min: 8, max: 12 } };
+    expect(
+      lessonPath([olderOnly, runToFirst], PILOT_AGE_BAND).map((lesson) => lesson.slug),
+    ).toEqual(["run-to-first"]);
+    expect(lessonPath([olderOnly], PILOT_AGE_BAND)).toEqual([]);
   });
 
   it("formats the episode duration for the card", () => {
@@ -443,23 +478,83 @@ describe("lesson completion records", () => {
     ]);
     expect(JSON.stringify(rows)).not.toContain("Casey");
 
-    const read = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
-      headers: { cookie },
-    });
-    expect(read.status).toBe(200);
-    const view = json(read) as {
-      lesson: Lesson;
-      progress: { participantId: string; answers: { quizId: string; outcome: string }[] }[];
-    };
-    expect(view.lesson.slug).toBe(lesson.slug);
+    const view = await readPath(app, cookie, teamId);
+    expect(view.lessons.map((entry) => entry.slug)).toEqual(pilotPath().map((entry) => entry.slug));
     expect(view.progress.find((entry) => entry.participantId === casey)?.answers).toEqual([
-      expect.objectContaining({ quizId: first.id, outcome: "correct" }),
+      expect.objectContaining({ episodeSlug: lesson.slug, quizId: first.id, outcome: "correct" }),
     ]);
 
-    const coachRead = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
-      headers: { cookie: coachCookie },
+    const coachView = await readPath(app, coachCookie, teamId);
+    expect(coachView.progress).toEqual([]);
+    expect(coachView.lessons.map((entry) => entry.completedParticipants)).toEqual([0, 0]);
+  });
+
+  it("records an answer for a later episode in the path and keeps it apart from the first", async () => {
+    const { app, sql } = flagOn;
+    const coachCookie = await signIn(app);
+    const { teamId, participantIds } = await seedTeam(app, coachCookie);
+    const [casey] = participantIds;
+    const [, second] = pilotPath();
+    const [item] = second?.quiz ?? [];
+    if (casey === undefined || second === undefined || item === undefined) {
+      throw new Error("Seed data is missing.");
+    }
+    const cookie = await joinAsSecondAdult(app, coachCookie, teamId, casey);
+
+    const reply = await answer(
+      app,
+      cookie,
+      teamId,
+      { participantId: casey, quizId: item.id, answer: item.answer },
+      second,
+    );
+    expect(reply.status).toBe(200);
+    expect(json(reply)).toMatchObject({
+      answer: { episodeSlug: second.slug, quizId: item.id, outcome: "correct" },
     });
-    expect(json(coachRead)).toMatchObject({ progress: [], completedParticipants: 0 });
+    const rows = (await sql
+      .prepare("SELECT episode_slug, quiz_id FROM lesson_answers WHERE participant_id = ?")
+      .all([casey])) as { episode_slug: string; quiz_id: string }[];
+    expect(rows).toEqual([{ episode_slug: second.slug, quiz_id: item.id }]);
+
+    const view = await readPath(app, cookie, teamId);
+    expect(view.progress[0]?.answers).toEqual([
+      expect.objectContaining({ episodeSlug: second.slug, quizId: item.id }),
+    ]);
+  });
+
+  it("answers 404 for an episode outside the team's path and for a quiz item of another episode", async () => {
+    const { app, sql } = flagOn;
+    const coachCookie = await signIn(app);
+    const { teamId, participantIds } = await seedTeam(app, coachCookie);
+    const [casey] = participantIds;
+    const [first, second] = pilotPath();
+    const [secondItem] = second?.quiz ?? [];
+    if (casey === undefined || first === undefined || secondItem === undefined) {
+      throw new Error("Seed data is missing.");
+    }
+    const cookie = await joinAsSecondAdult(app, coachCookie, teamId, casey);
+
+    const unknownEpisode = await answer(app, cookie, teamId, {
+      participantId: casey,
+      episodeSlug: "not-an-episode",
+      quizId: secondItem.id,
+      answer: secondItem.answer,
+    });
+    expect(unknownEpisode.status).toBe(404);
+    expect(json(unknownEpisode)).toEqual({ error: "lesson not found" });
+
+    const wrongEpisode = await answer(
+      app,
+      cookie,
+      teamId,
+      { participantId: casey, quizId: secondItem.id, answer: secondItem.answer },
+      first,
+    );
+    expect(wrongEpisode.status).toBe(404);
+    expect(json(wrongEpisode)).toEqual({ error: "quiz item not found" });
+    const rows = (await sql.prepare("SELECT id FROM lesson_answers").all([])) as unknown[];
+    expect(rows).toHaveLength(0);
   });
 
   it("refuses a coach who is not the child's guardian and shows the coach no per-child answers", async () => {
@@ -528,7 +623,7 @@ describe("lesson completion records", () => {
     expect(json(write)).toEqual({ error: "participant not found" });
   });
 
-  it("gives a coach the completed-participant count for the current lesson", async () => {
+  it("gives a coach the completed-participant count for each lesson in the path", async () => {
     const { app } = flagOn;
     const cookie = await signIn(app);
     const { teamId, participantIds } = await seedTeam(app, cookie);
@@ -549,10 +644,8 @@ describe("lesson completion records", () => {
       ).toBe(200);
     }
 
-    const read = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
-      headers: { cookie },
-    });
-    expect((json(read) as { completedParticipants: number }).completedParticipants).toBe(1);
+    const view = await readPath(app, cookie, teamId);
+    expect(view.lessons.map((entry) => entry.completedParticipants)).toEqual([1, 0]);
     expect(lessonCompleted(lesson, [])).toBe(false);
   });
 
@@ -580,14 +673,9 @@ describe("lesson completion records", () => {
     expect(other.status).toBe(404);
     expect(json(other)).toEqual({ error: "participant not found" });
 
-    const read = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
-      headers: { cookie: guardianCookie },
-    });
-    const view = json(read) as Record<string, unknown> & {
-      progress: { participantId: string }[];
-    };
+    const view = await readPath(app, guardianCookie, teamId);
     expect(view.progress.map((entry) => entry.participantId)).toEqual([casey]);
-    expect(view).not.toHaveProperty("completedParticipants");
+    for (const entry of view.lessons) expect(entry).not.toHaveProperty("completedParticipants");
   });
 
   it("refuses unauthenticated, stranger, unknown-item, and out-of-range writes", async () => {
@@ -600,7 +688,7 @@ describe("lesson completion records", () => {
 
     const anonymous = await app.handle("POST", `/api/teams/${teamId}/lessons/current/answers`, {
       headers: sameOrigin,
-      body: { participantId: casey, quizId: first.id, answer: 0 },
+      body: { participantId: casey, ...episodeOf(currentLesson()), quizId: first.id, answer: 0 },
     });
     expect(anonymous.status).toBe(401);
 
@@ -638,28 +726,28 @@ describe("lesson completion records", () => {
   });
 });
 
-describe("lesson of the week card on /app", () => {
-  it("renders the card with poster, duration, watch link, quiz, and coach count but no feedback or answer key", async () => {
+describe("lesson path card on /app", () => {
+  it("lists every lesson with poster, duration, watch link and coach count, but no feedback or answer key", async () => {
     const { app } = flagOn;
     const cookie = await signIn(app);
     await seedTeam(app, cookie);
-    const lesson = currentLesson();
 
     const page = await app.handle("GET", "/app", { headers: { cookie } });
     expect(page.status).toBe(200);
     const html = await pageText(page);
-    expect(html).toContain("Lesson of the week");
-    expect(html).toContain(lesson.title);
-    expect(html).toContain(lesson.posterUrl);
-    expect(html).toContain(formatLessonDuration(lesson.durationSeconds));
-    expect(html).toContain(`href="${lesson.pageUrl}"`);
-    expect(html).toContain("Watch");
-    for (const item of lesson.quiz) {
-      expect(html).toContain(item.prompt);
-      expect(html).not.toContain(item.feedback.correct);
-      expect(html).not.toContain(item.feedback.wrong);
+    expect(html).toContain('aria-label="Lessons"');
+    for (const lesson of pilotPath()) {
+      expect(html).toContain(lesson.title);
+      expect(html).toContain(lesson.posterUrl);
+      expect(html).toContain(formatLessonDuration(lesson.durationSeconds));
+      expect(html).toContain(`href="${lesson.pageUrl}"`);
+      for (const item of lesson.quiz) {
+        expect(html).not.toContain(item.feedback.correct);
+        expect(html).not.toContain(item.feedback.wrong);
+      }
     }
-    expect(html).toContain("0 players finished this lesson");
+    expect(html).toContain("Watch");
+    expect(html.split("0 players finished this lesson")).toHaveLength(3);
     expect(html).not.toContain("LessonAnswers");
   });
 
@@ -688,7 +776,7 @@ describe("lesson of the week card on /app", () => {
     const html = await pageText(
       await app.handle("GET", "/app", { headers: { cookie: guardianCookie } }),
     );
-    expect(html).toContain("Lesson of the week");
+    expect(html).toContain('aria-label="Lessons"');
     expect(html).toContain(first.feedback.wrong);
     expect(html).not.toContain(first.feedback.correct);
     expect(html).not.toContain(second.feedback.correct);
@@ -706,7 +794,7 @@ describe("lesson of the week card on /app", () => {
     expect(page.status).toBe(200);
     const html = await pageText(page);
     expect(html).toContain("Coach Pitch Comets");
-    expect(html).not.toContain("Lesson of the week");
+    expect(html).not.toContain('aria-label="Lessons"');
     expect(html).not.toContain("dimasciobaseball");
 
     const read = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
@@ -724,13 +812,11 @@ function setSeasonBand(app: App, cookie: string, teamId: string, seasonId: strin
   });
 }
 
-async function currentSlug(app: App, cookie: string, teamId: string): Promise<string> {
-  const read = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
-    headers: { cookie },
-  });
-  expect(read.status).toBe(200);
-  return (json(read) as { lesson: { slug: string } }).lesson.slug;
+async function pathSlugs(app: App, cookie: string, teamId: string): Promise<string[]> {
+  return (await readPath(app, cookie, teamId)).lessons.map((lesson) => lesson.slug);
 }
+
+const PILOT_SLUGS = ["its-ok-to-strike-out", "run-to-first"];
 
 async function storedBand(target: LessonTestApplication, seasonId: string) {
   const rows = (await target.sql
@@ -763,10 +849,7 @@ describe("season lesson age band", () => {
       teams: [{ seasons: [{ id: seasonId, lessonAgeBand: { min: 8, max: 12 } }] }],
     });
 
-    for (let week = 0; week < 3; week += 1) {
-      now = MONDAY_2026_10_26_NOON_UTC + week * 7 * DAY_MS;
-      expect(await currentSlug(app, await signIn(app), teamId)).toBe("its-ok-to-strike-out");
-    }
+    expect(await pathSlugs(app, cookie, teamId)).toEqual(["its-ok-to-strike-out"]);
   });
 
   it("falls back to the 5-7 pilot band when the season has no band or the band is cleared", async () => {
@@ -776,13 +859,7 @@ describe("season lesson age band", () => {
     const team = await app.handle("GET", `/api/teams/${teamId}`, { headers: { cookie } });
     expect((json(team) as { seasons: object[] }).seasons[0]).not.toHaveProperty("lessonAgeBand");
 
-    const pilotPicks: string[] = [];
-    for (let week = 1; week >= 0; week -= 1) {
-      now = MONDAY_2026_10_26_NOON_UTC + week * 7 * DAY_MS;
-      pilotPicks.push(currentLesson().slug);
-      expect(await currentSlug(app, await signIn(app), teamId)).toBe(currentLesson().slug);
-    }
-    expect(new Set(pilotPicks)).toEqual(new Set(["its-ok-to-strike-out", "run-to-first"]));
+    expect(await pathSlugs(app, cookie, teamId)).toEqual(PILOT_SLUGS);
 
     const banded = await setSeasonBand(app, cookie, teamId, seasonId, {
       lessonAgeBand: { min: 8, max: 12 },
@@ -792,12 +869,12 @@ describe("season lesson age band", () => {
     expect(cleared.status).toBe(200);
     expect((json(cleared) as { season: object }).season).not.toHaveProperty("lessonAgeBand");
     expect(await storedBand(flagOn, seasonId)).toBeNull();
-    expect(await currentSlug(app, cookie, teamId)).toBe(currentLesson().slug);
+    expect(await pathSlugs(app, cookie, teamId)).toEqual(PILOT_SLUGS);
 
     await sql
       .prepare("UPDATE seasons SET lesson_age_band = ? WHERE id = ?")
       .run(["{not json", seasonId]);
-    expect(await currentSlug(app, cookie, teamId)).toBe(currentLesson().slug);
+    expect(await pathSlugs(app, cookie, teamId)).toEqual(PILOT_SLUGS);
   });
 
   it("lets only the team owner set the season band", async () => {
@@ -857,21 +934,42 @@ describe("lesson review follow-ups", () => {
     await sql
       .prepare("UPDATE seasons SET time_zone = ? WHERE id = ?")
       .run(["Mars/Olympus", seasonId]);
-    now = Date.UTC(2026, 10, 2, 7, 30);
-    const utcPick = selectLessonOfTheWeek(vendoredLessons, PILOT_AGE_BAND, now, "UTC");
-    const losAngelesPick = selectLessonOfTheWeek(
-      vendoredLessons,
-      PILOT_AGE_BAND,
-      now,
-      TEAM_TIME_ZONE,
-    );
-    expect(utcPick?.slug).not.toBe(losAngelesPick?.slug);
-
     const freshCookie = await signIn(app);
-    expect(await currentSlug(app, freshCookie, teamId)).toBe(utcPick?.slug);
+    expect(await pathSlugs(app, freshCookie, teamId)).toEqual(PILOT_SLUGS);
     const page = await app.handle("GET", "/app", { headers: { cookie: freshCookie } });
     expect(page.status).toBe(200);
-    expect(await pageText(page)).toContain("Lesson of the week");
+    expect(await pageText(page)).toContain('aria-label="Lessons"');
+  });
+
+  it("refuses an episode the team's age band leaves out of the path, and writes nothing", async () => {
+    const { app, sql } = flagOn;
+    const ownerCookie = await signIn(app);
+    const { teamId, seasonId, participantIds } = await seedTeam(app, ownerCookie);
+    const [casey] = participantIds;
+    const [item] = runToFirst.quiz;
+    if (casey === undefined || item === undefined) throw new Error("Seed data is missing.");
+    const guardianCookie = await joinAsSecondAdult(app, ownerCookie, teamId, casey);
+    const banded = await setSeasonBand(app, ownerCookie, teamId, seasonId, {
+      lessonAgeBand: { min: 8, max: 12 },
+    });
+    expect(banded.status).toBe(200);
+    expect(await pathSlugs(app, guardianCookie, teamId)).toEqual(["its-ok-to-strike-out"]);
+
+    const refused = await answer(
+      app,
+      guardianCookie,
+      teamId,
+      { participantId: casey, quizId: item.id, answer: item.answer },
+      runToFirst,
+    );
+    expect(refused.status).toBe(404);
+    expect(json(refused)).toEqual({ error: "lesson not found" });
+    for (const table of ["lesson_answers", "skill_events"]) {
+      const rows = (await sql
+        .prepare(`SELECT id FROM ${table} WHERE participant_id = ?`)
+        .all([casey])) as unknown[];
+      expect(rows).toHaveLength(0);
+    }
   });
 
   it("treats a double tap as one upsert and answers 200 every time", async () => {
@@ -915,7 +1013,12 @@ describe("lesson review follow-ups", () => {
     const services = lessonServices(db, clock, {
       catalog: staticLessonCatalog(vendoredLessons),
     });
-    const input = { participantId: casey, quizId: first.id, answer: first.answer };
+    const input = {
+      participantId: casey,
+      ...episodeOf(currentLesson()),
+      quizId: first.id,
+      answer: first.answer,
+    };
     const scope = { teamId, organizationId: SNACKDAY_ORGANIZATION_ID };
     const identity = { account: { id: "" }, person: { id: personId, displayName: "" } };
     const reauthenticate = () => Promise.resolve(identity);
@@ -940,36 +1043,33 @@ describe("lesson review follow-ups", () => {
     if (casey === undefined || first === undefined) throw new Error("Seed data is missing.");
     const cookie = await joinAsSecondAdult(app, ownerCookie, teamId, casey);
 
-    const before = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
-      headers: { cookie },
-    });
-    const beforeView = json(before) as { lesson: { quiz: Record<string, unknown>[] } };
-    expect(beforeView.lesson.quiz.length).toBeGreaterThan(0);
-    for (const item of beforeView.lesson.quiz) expect(item).not.toHaveProperty("answer");
+    const beforeView = await readPath(app, cookie, teamId);
+    for (const lesson of beforeView.lessons) {
+      expect(lesson.quiz.length).toBeGreaterThan(0);
+      for (const item of lesson.quiz) {
+        expect(item).not.toHaveProperty("answer");
+        expect(item).not.toHaveProperty("feedback");
+      }
+    }
 
     await answer(app, cookie, teamId, {
       participantId: casey,
       quizId: first.id,
       answer: first.answer,
     });
-    const after = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
-      headers: { cookie },
-    });
-    const afterView = json(after) as {
-      lesson: { quiz: Record<string, unknown>[] };
-      progress: { participantId: string; answers: { quizId: string; feedback: string }[] }[];
-    };
-    for (const item of afterView.lesson.quiz) expect(item).not.toHaveProperty("answer");
+    const afterView = await readPath(app, cookie, teamId);
+    for (const lesson of afterView.lessons) {
+      for (const item of lesson.quiz) expect(item).not.toHaveProperty("answer");
+    }
     expect(afterView.progress).toEqual([
       {
         participantId: casey,
         answers: [expect.objectContaining({ quizId: first.id, feedback: first.feedback.correct })],
       },
     ]);
-    const coach = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
-      headers: { cookie: ownerCookie },
-    });
-    expect(json(coach)).toMatchObject({ progress: [], completedParticipants: 0 });
+    const coach = await readPath(app, ownerCookie, teamId);
+    expect(coach.progress).toEqual([]);
+    expect(coach.lessons.map((lesson) => lesson.completedParticipants)).toEqual([0, 0]);
   });
 
   it("caches a catalog failure for 60 seconds and shares one in-flight load", async () => {
@@ -1036,17 +1136,40 @@ describe("lesson review follow-ups", () => {
 });
 
 describe("lesson answer island", () => {
-  const quiz = [
-    { id: "after-a-strikeout", prompt: "What do you do next?", choices: ["Pout", "Try again"] },
-    { id: "eyes-on-the-ball", prompt: "Where do your eyes go?", choices: ["Ball", "Sky"] },
+  const episode = (slug: string, number: number, quizIds: readonly string[]) => ({
+    seriesId: "blooper",
+    slug,
+    number,
+    title: `Episode ${number}`,
+    pageUrl: `https://learn.dimasciobaseball.com/episodes/${slug}/`,
+    posterUrl: `https://media.dimasciobaseball.com/episodes/${slug}/v1/poster.jpg`,
+    durationSeconds: 120,
+    quiz: quizIds.map((id) => ({ id, prompt: `Question ${id}?`, choices: ["A", "B"] })),
+  });
+  const lessons = [
+    episode("its-ok-to-strike-out", 1, ["after-a-strikeout", "eyes-on-the-ball"]),
+    episode("run-to-first", 2, ["where-to-run"]),
+    episode("third-episode", 3, ["third-check"]),
   ];
   const players = [{ participantId: "participant_casey", label: "Casey Kid" }];
+  const correct = (episodeSlug: string, quizId: string) => ({
+    participantId: "participant_casey",
+    seriesId: "blooper",
+    episodeSlug,
+    quizId,
+    answer: 1,
+    outcome: "correct" as const,
+    feedback: `Yes to ${quizId}.`,
+  });
 
-  it("posts ids only and shows the feedback line the server returned", async () => {
+  it("posts the episode and ids only and shows the feedback line the server returned", async () => {
     const posted: { url: string; body: unknown }[] = [];
+    const [first] = lessons;
+    if (first === undefined) throw new Error("Fixture is missing.");
     const result = await submitLessonAnswer(
       "team_comets",
       "participant_casey",
+      first,
       "after-a-strikeout",
       1,
       (url, body) => {
@@ -1056,6 +1179,8 @@ describe("lesson answer island", () => {
           json: {
             answer: {
               participantId: "participant_casey",
+              seriesId: "blooper",
+              episodeSlug: first.slug,
               quizId: "after-a-strikeout",
               answer: 1,
               outcome: "correct",
@@ -1068,12 +1193,18 @@ describe("lesson answer island", () => {
     expect(posted).toEqual([
       {
         url: "/api/teams/team_comets/lessons/current/answers",
-        body: { participantId: "participant_casey", quizId: "after-a-strikeout", answer: 1 },
+        body: {
+          participantId: "participant_casey",
+          seriesId: "blooper",
+          episodeSlug: first.slug,
+          quizId: "after-a-strikeout",
+          answer: 1,
+        },
       },
     ]);
     if (result === undefined) throw new Error("The answer must save.");
     const answers = mergeLessonAnswer([], result);
-    const props = { answers, players, quiz, teamId: "team_comets" };
+    const props = { answers, players, lessons, teamId: "team_comets" };
 
     const html = renderToStaticMarkup(createElement(LessonAnswers, props));
     expect(html).toContain("Answering for Casey Kid");
@@ -1084,26 +1215,88 @@ describe("lesson answer island", () => {
     );
   });
 
-  it("returns nothing for a refused write and replaces an earlier answer for the same item", async () => {
+  it("returns nothing for a refused write and replaces an earlier answer for the same item of the same episode only", async () => {
+    const [first] = lessons;
+    if (first === undefined) throw new Error("Fixture is missing.");
     expect(
-      await submitLessonAnswer("team_comets", "participant_rowan", "after-a-strikeout", 0, () =>
-        Promise.resolve({ ok: false, json: undefined }),
+      await submitLessonAnswer(
+        "team_comets",
+        "participant_rowan",
+        first,
+        "after-a-strikeout",
+        0,
+        () => Promise.resolve({ ok: false, json: undefined }),
       ),
     ).toBeUndefined();
     const wrong = {
-      participantId: "participant_casey",
-      quizId: "after-a-strikeout",
+      ...correct("its-ok-to-strike-out", "after-a-strikeout"),
       answer: 0,
       outcome: "try_again" as const,
       feedback: "Not quite.",
     };
     const right = { ...wrong, answer: 1, outcome: "correct" as const, feedback: "Yes!" };
+    const otherEpisode = { ...right, episodeSlug: "run-to-first" };
     expect(mergeLessonAnswer([wrong], right)).toEqual([right]);
+    expect(mergeLessonAnswer([otherEpisode], right)).toEqual([otherEpisode, right]);
     const html = renderToStaticMarkup(
-      createElement(LessonAnswers, { answers: [right], players, quiz, teamId: "team_comets" }),
+      createElement(LessonAnswers, { answers: [right], players, lessons, teamId: "team_comets" }),
     );
     expect(html).toContain("Yes!");
     expect(html).not.toContain("Not quite.");
+  });
+
+  it("opens the first unfinished episode, keeps earned episodes done, and locks the rest", () => {
+    expect(episodeStates(lessons, [], "participant_casey")).toEqual(["next", "locked", "locked"]);
+
+    const firstDone = [
+      correct("its-ok-to-strike-out", "after-a-strikeout"),
+      correct("its-ok-to-strike-out", "eyes-on-the-ball"),
+    ];
+    expect(episodeStates(lessons, firstDone, "participant_casey")).toEqual([
+      "done",
+      "next",
+      "locked",
+    ]);
+
+    const onlySecondDone = [correct("run-to-first", "where-to-run")];
+    const gap = episodeStates(lessons, onlySecondDone, "participant_casey");
+    expect(gap).toEqual(["next", "done", "locked"]);
+    expect(selectedEpisode(lessons, gap, undefined)?.slug).toBe("its-ok-to-strike-out");
+    expect(selectedEpisode(lessons, gap, "blooper/run-to-first")?.slug).toBe("run-to-first");
+    expect(selectedEpisode(lessons, gap, "blooper/third-episode")?.slug).toBe(
+      "its-ok-to-strike-out",
+    );
+
+    const allDone = [...firstDone, ...onlySecondDone, correct("third-episode", "third-check")];
+    const finished = episodeStates(lessons, allDone, "participant_casey");
+    expect(finished).toEqual(["done", "done", "done"]);
+    expect(selectedEpisode(lessons, finished, undefined)?.slug).toBe("third-episode");
+    expect(episodeStates(lessons, allDone, "participant_rowan")).toEqual([
+      "next",
+      "locked",
+      "locked",
+    ]);
+  });
+
+  it("renders the path with done, next and locked steps and the next episode's watch link", () => {
+    const html = renderToStaticMarkup(
+      createElement(LessonAnswers, {
+        answers: [
+          correct("its-ok-to-strike-out", "after-a-strikeout"),
+          correct("its-ok-to-strike-out", "eyes-on-the-ball"),
+        ],
+        players,
+        lessons,
+        teamId: "team_comets",
+      }),
+    );
+    expect(html).toContain('aria-label="Lesson path"');
+    expect(html).toContain("Done");
+    expect(html).toContain("Up next");
+    expect(html).toContain("Locked");
+    expect(html).toContain('href="https://learn.dimasciobaseball.com/episodes/run-to-first/"');
+    expect(html).toContain("Question where-to-run?");
+    expect(html).not.toContain("Question third-check?");
   });
 
   it("refuses a guardian writing for a profile they do not manage", async () => {
