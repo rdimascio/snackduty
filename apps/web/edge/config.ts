@@ -31,6 +31,7 @@ export interface WorkerEnv {
   readonly SNACKDAY_COACH_REQUEST_TO?: string;
   readonly SNACKDAY_APPLE_CLIENT_ID?: string;
   readonly SNACKDAY_UPSTREAM_CREDENTIAL_PATH_LOGGING_SAFE?: string;
+  readonly SNACKDAY_LESSONS?: string;
   readonly SNACKDAY_INVITATION_OUTBOX_KEY?: string;
 }
 
@@ -42,6 +43,7 @@ export interface WorkerConfiguration {
   readonly coachRequestTo?: string;
   readonly appleClientId?: string;
   readonly upstreamCredentialPathLoggingSafe: boolean;
+  readonly lessons: boolean;
 }
 
 export const WORKER_CONFIGURATION_INVALID = "WORKER_CONFIGURATION_INVALID";
@@ -64,6 +66,7 @@ const VAR_NAMES = {
   coachRequestTo: "SNACKDAY_COACH_REQUEST_TO",
   appleClientId: "SNACKDAY_APPLE_CLIENT_ID",
   upstreamCredentialPathLoggingSafe: "SNACKDAY_UPSTREAM_CREDENTIAL_PATH_LOGGING_SAFE",
+  lessons: "SNACKDAY_LESSONS",
 } as const;
 
 const BINDING_NAMES = ["DB", "ASSETS", "EMAIL", "REQUEST_LIMITER", "BOOKING_LIMITER"] as const;
@@ -79,6 +82,7 @@ function text(env: WorkerEnv): EnvironmentText {
     [VAR_NAMES.appleClientId]: env.SNACKDAY_APPLE_CLIENT_ID,
     [VAR_NAMES.upstreamCredentialPathLoggingSafe]:
       env.SNACKDAY_UPSTREAM_CREDENTIAL_PATH_LOGGING_SAFE,
+    [VAR_NAMES.lessons]: env.SNACKDAY_LESSONS,
     [INVITATION_KEY_NAME]: env.SNACKDAY_INVITATION_OUTBOX_KEY,
   };
 }
@@ -163,6 +167,9 @@ export function workerConfiguration(env: WorkerEnv): WorkerConfiguration {
       VAR_NAMES.upstreamCredentialPathLoggingSafe,
     ),
   );
+  const lessons = collector.parsed(VAR_NAMES.lessons, () =>
+    explicitBoolean(vars[VAR_NAMES.lessons], VAR_NAMES.lessons),
+  );
   const appleClientId = present(vars[VAR_NAMES.appleClientId]);
   if (
     collector.names.length > 0 ||
@@ -170,7 +177,8 @@ export function workerConfiguration(env: WorkerEnv): WorkerConfiguration {
     baseUrl === undefined ||
     emailFrom === undefined ||
     invitationKey === undefined ||
-    loggingSafe === undefined
+    loggingSafe === undefined ||
+    lessons === undefined
   ) {
     throw new WorkerConfigurationError(collector.names);
   }
@@ -180,6 +188,7 @@ export function workerConfiguration(env: WorkerEnv): WorkerConfiguration {
     emailFrom,
     invitationKey,
     upstreamCredentialPathLoggingSafe: loggingSafe,
+    lessons,
     ...(coachTo === undefined ? {} : { coachRequestTo: coachTo }),
     ...(appleClientId === undefined ? {} : { appleClientId }),
   };

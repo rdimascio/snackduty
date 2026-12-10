@@ -35,6 +35,7 @@ In `apps/web/wrangler.jsonc`, `vars`:
 - `SNACKDAY_COACH_REQUEST_TO`: where lesson requests go.
 - `SNACKDAY_PUBLIC_BASE_URL`: keep `https://snackday.app/`.
 - Optional `SNACKDAY_APPLE_CLIENT_ID`: set it to turn on Sign in with Apple.
+- `SNACKDAY_LESSONS`: committed as `"true"`. It turns on the Coach Blooper lesson path, lesson answers and player cards. The Worker reads the Reel catalog from `https://learn.dimasciobaseball.com/episodes.json`. Set it to `"false"` and redeploy to turn them off; any other value fails boot.
 
 The committed addresses end in `.invalid`, and the Worker refuses them: until you replace
 both, every request answers 503. The two `ratelimits` `namespace_id` values (`1001`, `1002`)

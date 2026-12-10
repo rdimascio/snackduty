@@ -204,6 +204,17 @@ async function proveMainWorker(): Promise<void> {
       `status ${unknownAsset.status}`,
     );
 
+    const lessonRoute = await get(
+      harness,
+      SNACKDAY_HOST,
+      `/api/teams/${FALCONS_TEAM}/lessons/current`,
+    );
+    check(
+      "SNACKDAY_LESSONS registers the lesson route (401 signed out, not 404), with no catalog fetch",
+      lessonRoute.status === 401,
+      `status ${lessonRoute.status}`,
+    );
+
     const font = await get(harness, COACH_HOST, "/fonts/inter-latin-wght-normal.woff2");
     check(
       "fonts come from the ASSETS binding with the host's CSP",

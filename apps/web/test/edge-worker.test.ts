@@ -1,7 +1,15 @@
+import { createHash, randomUUID } from "node:crypto";
+
 import type { SqlDatabase } from "@lesto/db";
+import type { Lesson } from "@snackday/domain";
 import { afterAll, describe, expect, it } from "vitest";
 import { unstable_readConfig } from "wrangler";
 
+import { applySeed } from "../app/dev/seed-database";
+import { SEED_PERSONAS } from "../app/dev/seed-personas";
+import { staticLessonCatalog } from "../app/lessons/catalog";
+import { VERIFIED_SESSION_COOKIE } from "../app/lib/server/identity";
+import { REEL_MEDIA_ORIGIN } from "../app/server/content-security-policy";
 import { WorkerConfigurationError, workerConfiguration } from "../edge/config";
 import type { WorkerEnv } from "../edge/config";
 import { staleEdgeModules } from "../edge/manifest-source";
@@ -232,6 +240,115 @@ describe("the Worker front door", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("content-security-policy")).toBe(MAIN_COACH_POLICY);
+  });
+});
+
+const LESSON_TITLE = "Edge Ready Position";
+
+const EDGE_LESSON: Lesson = {
+  seriesId: "edge-series",
+  seriesTitle: "Edge Series",
+  slug: "edge-ready-position",
+  number: 1,
+  title: LESSON_TITLE,
+  ages: { min: 2, max: 18 },
+  pageUrl: "https://learn.dimasciobaseball.com/episodes/edge-ready-position/",
+  posterUrl: `${REEL_MEDIA_ORIGIN}/episodes/edge-ready-position/v1/poster.jpg`,
+  durationSeconds: 60,
+  quiz: [
+    {
+      id: "edge-ready-check",
+      prompt: "Where are your hands?",
+      choices: ["On your hips", "Out in front"],
+      answer: 1,
+      feedback: { correct: "Yes.", wrong: "Try again." },
+    },
+  ],
+};
+
+async function seededParentCookie(fixture: EdgeFixture): Promise<string> {
+  await applySeed(fixture.sql);
+  const token = randomUUID();
+  const stored = createHash("sha256").update(`snackday:verified:v1:${token}`).digest("hex");
+  await fixture.sql
+    .prepare("INSERT INTO lesto_sessions (token, user_id, expires_at) VALUES (?, ?, ?)")
+    .run([stored, persona("parent").accountId, Date.now() + 3_600_000]);
+  return `${VERIFIED_SESSION_COOKIE}=${token}`;
+}
+
+function persona(key: string) {
+  const found = SEED_PERSONAS.find((entry) => entry.key === key);
+  if (found === undefined) throw new Error(`No seeded persona ${key}.`);
+  return found;
+}
+
+describe("lessons on the Worker", () => {
+  it("reads SNACKDAY_LESSONS as an explicit switch and refuses any other value", () => {
+    const base = {
+      DB: { prepare: () => ({}) as never, batch: () => Promise.resolve([]) },
+      ASSETS: MISSING_ASSETS,
+      EMAIL: { send: () => Promise.resolve({ messageId: "m" }) },
+      REQUEST_LIMITER: { limit: () => Promise.resolve({ success: true }) },
+      BOOKING_LIMITER: { limit: () => Promise.resolve({ success: true }) },
+      ...TEST_VARS,
+    } satisfies WorkerEnv;
+
+    expect(workerConfiguration(base).lessons).toBe(true);
+    expect(workerConfiguration({ ...base, SNACKDAY_LESSONS: "false" }).lessons).toBe(false);
+    expect(workerConfiguration({ ...base, SNACKDAY_LESSONS: undefined }).lessons).toBe(false);
+    expect(() => workerConfiguration({ ...base, SNACKDAY_LESSONS: "yes" })).toThrow(
+      WorkerConfigurationError,
+    );
+    expect(committedConfig.vars["SNACKDAY_LESSONS"]).toBe("true");
+  });
+
+  it("shows a signed-in guardian the lesson path on /app and registers the lesson route", async () => {
+    const fixture = await edge({ lessonCatalog: staticLessonCatalog([EDGE_LESSON]) });
+    const cookie = await seededParentCookie(fixture);
+
+    const page = await fixture.fetch("snackday.app", "/app", { headers: { cookie } });
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    expect(html).toContain('aria-label="Lessons"');
+    expect(html).toContain(LESSON_TITLE);
+    expect(html).not.toContain(EDGE_LESSON.quiz[0]?.feedback.correct);
+
+    const anonymous = await fixture.fetch(
+      "snackday.app",
+      "/api/teams/team_seed_falcons/lessons/current",
+    );
+    expect(anonymous.status).toBe(401);
+
+    const ballplayer = await (
+      await fixture.fetch("ballplayer.co", "/app", { headers: { cookie } })
+    ).text();
+    expect(ballplayer).toContain("No player cards yet");
+    expect(ballplayer).not.toContain("Cards are off");
+  });
+
+  it("serves no lesson card and no lesson route when SNACKDAY_LESSONS is false", async () => {
+    const fixture = await edge({
+      env: { SNACKDAY_LESSONS: "false" },
+      lessonCatalog: staticLessonCatalog([EDGE_LESSON]),
+    });
+    const cookie = await seededParentCookie(fixture);
+
+    const page = await fixture.fetch("snackday.app", "/app", { headers: { cookie } });
+    expect(page.status).toBe(200);
+    expect(await page.text()).not.toContain('aria-label="Lessons"');
+    const route = await fixture.fetch(
+      "snackday.app",
+      "/api/teams/team_seed_falcons/lessons/current",
+      {
+        headers: { cookie },
+      },
+    );
+    expect(route.status).toBe(404);
+
+    const ballplayer = await (
+      await fixture.fetch("ballplayer.co", "/app", { headers: { cookie } })
+    ).text();
+    expect(ballplayer).toContain("Cards are off");
   });
 });
 

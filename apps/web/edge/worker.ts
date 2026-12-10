@@ -11,6 +11,8 @@ import type { LestoResponse, Middleware } from "@lesto/web";
 
 import { STATIC_HOST_ORGANIZATIONS, hostName, staticModulesForHost } from "../app/brand/brand";
 import { bookingClientKey } from "../app/coach/booking-rate-limit";
+import { reelLessonCatalog } from "../app/lessons/catalog";
+import type { LessonCatalog } from "../app/lessons/catalog";
 import { logAccessLine, redactingLogRequest } from "../app/lib/server/access-log";
 import { createAppleIdentityVerifier } from "../app/lib/server/apple-identity";
 import type { Clock } from "../app/lib/server/application-contracts";
@@ -48,6 +50,8 @@ export interface EdgeWorkerOptions {
   /** Defaults to the D1 binding `env.DB`; a test passes a SQLite handle. */
   readonly openSql?: (env: WorkerEnv) => SqlDatabase;
   readonly clock?: Clock;
+  /** Defaults to the live Reel catalog; a test passes a static one so it never reaches the network. */
+  readonly lessonCatalog?: LessonCatalog;
 }
 
 export interface EdgeWorker {
@@ -174,6 +178,10 @@ async function buildEdgeApplication(
     developmentSignIn: false,
     inviteDelivery,
     exposeCalendarFeeds: configuration.upstreamCredentialPathLoggingSafe,
+    lessons: {
+      enabled: configuration.lessons,
+      catalog: options.lessonCatalog ?? reelLessonCatalog({ clock }),
+    },
     invitationCipher: aesGcmInvitationPayloadCipher(configuration.invitationKey),
     emailSignIn: { transport, publicBaseUrl: configuration.publicBaseUrl },
     currentAfterResponse: () => afterResponse.getStore(),
