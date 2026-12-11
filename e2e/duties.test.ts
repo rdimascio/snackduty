@@ -39,6 +39,20 @@ function slotRow(session: RoleSession, eventTitle: string, label: string): Locat
     .filter({ has: session.page.getByText(label, { exact: true }) });
 }
 
+function eventCard(session: RoleSession, eventTitle: string): Locator {
+  return main(session.page)
+    .locator("li")
+    .filter({ has: session.page.getByRole("list", { name: `Duties for ${eventTitle}` }) });
+}
+
+async function openAssignPanel(session: RoleSession, eventTitle: string): Promise<Locator> {
+  const card = eventCard(session, eventTitle);
+  await card.getByText("Assign an adult", { exact: true }).click();
+  const form = card.getByRole("form", { name: `Assign a duty for ${eventTitle}` });
+  await form.waitFor({ state: "visible" });
+  return form;
+}
+
 async function slotState(session: RoleSession, eventTitle: string, label: string) {
   return slotRow(session, eventTitle, label).first().getAttribute("data-slot-state");
 }
@@ -173,10 +187,15 @@ describe("duties as owner (head-coach)", () => {
     const member = persona("team-member");
     await asRole(scenario(), "head-coach", async (session) => {
       await openFresh(session, DUTIES_PAGE);
-      const form = slotRow(session, HAWKS, "Field setup").getByRole("form", {
-        name: "Assign Field setup",
-      });
-      await form.getByLabel("Assign an adult").selectOption(member.personId);
+      const form = await openAssignPanel(session, HAWKS);
+      expect(
+        await eventCard(session, HAWKS)
+          .getByRole("form", { name: /^Assign/u })
+          .count(),
+      ).toBe(1);
+      expect(await slotRow(session, HAWKS, "Field setup").getByRole("form").count()).toBe(0);
+      await form.getByLabel("Duty", { exact: true }).selectOption(SLOTS.hawksFieldSetup);
+      await form.getByLabel("Adult", { exact: true }).selectOption(member.personId);
       await form.getByRole("button", { name: "Assign", exact: true }).click();
       await waitForStatus(session.page, `${member.displayName} now holds Field setup.`);
       expect(slotAssignee(scenario(), SLOTS.hawksFieldSetup)).toBe(member.personId);
@@ -211,8 +230,9 @@ describe("duties as owner (head-coach)", () => {
     const coCoach = persona("co-coach");
     await asRole(scenario(), "head-coach", async (session) => {
       await openFresh(session, DUTIES_PAGE);
-      const form = slotRow(session, HAWKS, "Snacks").getByRole("form", { name: "Assign Snacks" });
-      await form.getByLabel("Assign an adult").selectOption(coCoach.personId);
+      const form = await openAssignPanel(session, HAWKS);
+      await form.getByLabel("Duty", { exact: true }).selectOption(SLOTS.hawksSnacks);
+      await form.getByLabel("Adult", { exact: true }).selectOption(coCoach.personId);
       await form.getByRole("button", { name: "Assign", exact: true }).click();
       await waitForStatus(session.page, `${coCoach.displayName} now holds Snacks.`);
       await openFresh(session, DUTIES_PAGE);
@@ -249,10 +269,9 @@ describe("duties as co-coach (co-coach)", () => {
       await waitForStatus(session.page, "Added E2E Chalk.");
 
       await openFresh(session, DUTIES_PAGE);
-      const assign = slotRow(session, OWLS, "E2E Chalk").getByRole("form", {
-        name: "Assign E2E Chalk",
-      });
-      await assign.getByLabel("Assign an adult").selectOption(parent.personId);
+      const assign = await openAssignPanel(session, OWLS);
+      await assign.getByLabel("Duty", { exact: true }).selectOption({ label: "E2E Chalk (open)" });
+      await assign.getByLabel("Adult", { exact: true }).selectOption(parent.personId);
       await assign.getByRole("button", { name: "Assign", exact: true }).click();
       await waitForStatus(session.page, `${parent.displayName} now holds E2E Chalk.`);
 
@@ -291,6 +310,7 @@ describe("duties as guardian of two (parent)", () => {
       await openFresh(session, DUTIES_PAGE);
       expect(await main(session.page).getByText("Add a duty slot").count()).toBe(0);
       expect(await main(session.page).getByText("Assign an adult").count()).toBe(0);
+      expect(await main(session.page).locator("form[aria-label^='Assign']").count()).toBe(0);
       await expectNoButton(session.page, "Unassign");
       expect(await slotRow(session, OWLS, "Snacks").getByRole("button").count()).toBe(0);
     });

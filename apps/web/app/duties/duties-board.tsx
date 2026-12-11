@@ -1,7 +1,7 @@
 import type { FormEvent, ReactNode } from "react";
 import { useState } from "react";
 
-import { Check, ChevronRight, MapPin, Plus } from "lucide-react";
+import { Check, ChevronRight, MapPin, Plus, UserPlus } from "lucide-react";
 
 import { Avatar } from "../components/ui/avatar";
 import { DateTile } from "../components/ui/date-tile";
@@ -44,9 +44,6 @@ const staticControls: BoardControls = {
 function reloadPage(): void {
   window.location.reload();
 }
-
-const compactFieldClass =
-  "block min-h-9 w-full min-w-0 rounded-lg border border-input bg-card px-2.5 py-1.5 text-sm text-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/25 disabled:bg-muted disabled:opacity-70";
 
 const formFieldClass =
   "mt-1.5 block min-h-10 w-full rounded-xl border border-input bg-card px-3 py-2 text-base text-foreground placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/25 disabled:bg-muted disabled:opacity-70 sm:text-sm";
@@ -124,53 +121,98 @@ function MyDutiesSection({
   );
 }
 
-function AssignForm({
+function slotOptionLabel(slot: DutySlotView): string {
+  if (slot.assignee === undefined) return `${slot.label} (open)`;
+  return `${slot.label} (${slot.assignee.displayName || "a team adult"})`;
+}
+
+function defaultAssignSlotId(slots: readonly DutySlotView[]): string | undefined {
+  return (slots.find((slot) => slot.assignee === undefined) ?? slots[0])?.id;
+}
+
+const coachSummaryClass =
+  "-mx-2 inline-flex cursor-pointer list-none items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-semibold text-muted-foreground hover:bg-muted hover:text-foreground group-open:text-foreground";
+
+const coachPanelClass = "group open:basis-full";
+
+function AssignPanel({
   adults,
-  disabled,
-  occurrenceId,
-  slot,
-  run,
+  controls,
+  occurrence,
 }: {
   adults: readonly DutyAdultOption[];
-  disabled: boolean;
-  occurrenceId: string;
-  slot: DutySlotView;
-  run: BoardControls["run"];
+  controls: BoardControls;
+  occurrence: DutyOccurrenceView;
 }): ReactNode {
-  const candidates = adults.filter((adult) => adult.personId !== slot.assignee?.personId);
-  if (candidates.length === 0) return null;
+  const disabled = !controls.interactive || controls.pendingOccurrenceId !== undefined;
+  const slotFieldId = `${occurrenceAnchor(occurrence.id)}-assign-slot`;
+  const adultFieldId = `${occurrenceAnchor(occurrence.id)}-assign-adult`;
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const value = new FormData(event.currentTarget).get("assigneePersonId");
-    if (typeof value !== "string" || value === "") return;
-    void run({ kind: "assign", occurrenceId, slotId: slot.id, assigneePersonId: value });
+    const data = new FormData(event.currentTarget);
+    const slotId = data.get("slotId");
+    const assigneePersonId = data.get("assigneePersonId");
+    if (typeof slotId !== "string" || slotId === "") return;
+    if (typeof assigneePersonId !== "string" || assigneePersonId === "") return;
+    void controls.run({ kind: "assign", occurrenceId: occurrence.id, slotId, assigneePersonId });
   }
 
   return (
-    <form
-      aria-label={`Assign ${slot.label}`}
-      className="mt-3 flex items-center gap-2 sm:max-w-md"
-      onSubmit={submit}
-    >
-      <label className="flex min-w-0 flex-1 items-center gap-2 text-[0.8125rem] text-muted-foreground">
-        <span className="shrink-0">Assign an adult</span>
-        <select className={compactFieldClass} disabled={disabled} name="assigneePersonId">
-          {candidates.map((adult) => (
-            <option key={adult.personId} value={adult.personId}>
-              {adult.displayName}
-            </option>
-          ))}
-        </select>
-      </label>
-      <button
-        className={buttonClass("secondary", "sm", "shrink-0")}
-        disabled={disabled}
-        type="submit"
+    <details className={coachPanelClass}>
+      <summary className={coachSummaryClass}>
+        <UserPlus aria-hidden="true" className="size-4" strokeWidth={2.25} />
+        Assign an adult
+      </summary>
+      <form
+        aria-label={`Assign a duty for ${occurrence.title}`}
+        className="mt-2 grid gap-3 pb-2 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
+        onSubmit={submit}
       >
-        Assign
-      </button>
-    </form>
+        <div>
+          <label className={formLabelClass} htmlFor={slotFieldId}>
+            Duty
+          </label>
+          <select
+            className={formFieldClass}
+            defaultValue={defaultAssignSlotId(occurrence.slots)}
+            disabled={disabled}
+            id={slotFieldId}
+            name="slotId"
+          >
+            {occurrence.slots.map((slot) => (
+              <option key={slot.id} value={slot.id}>
+                {slotOptionLabel(slot)}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label className={formLabelClass} htmlFor={adultFieldId}>
+            Adult
+          </label>
+          <select
+            className={formFieldClass}
+            disabled={disabled}
+            id={adultFieldId}
+            name="assigneePersonId"
+          >
+            {adults.map((adult) => (
+              <option key={adult.personId} value={adult.personId}>
+                {adult.displayName}
+              </option>
+            ))}
+          </select>
+        </div>
+        <button
+          className={buttonClass("secondary", "md", "min-h-10")}
+          disabled={disabled}
+          type="submit"
+        >
+          Assign
+        </button>
+      </form>
+    </details>
   );
 }
 
@@ -206,7 +248,6 @@ function SlotHolder({
 }
 
 function SlotRow({
-  adults,
   canManage,
   controls,
   locked,
@@ -214,7 +255,6 @@ function SlotRow({
   slot,
   viewerPersonId,
 }: {
-  adults: readonly DutyAdultOption[];
   canManage: boolean;
   controls: BoardControls;
   locked: boolean;
@@ -285,15 +325,6 @@ function SlotRow({
           ) : null}
         </div>
       </div>
-      {canManage && !locked ? (
-        <AssignForm
-          adults={adults}
-          disabled={disabled}
-          occurrenceId={occurrenceId}
-          run={controls.run}
-          slot={slot}
-        />
-      ) : null}
     </li>
   );
 }
@@ -324,8 +355,8 @@ function AddSlotForm({
   }
 
   return (
-    <details className={cn("group border-t border-border py-2.5", cardInset)}>
-      <summary className="-mx-2 inline-flex cursor-pointer list-none items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-semibold text-muted-foreground hover:bg-muted hover:text-foreground">
+    <details className={coachPanelClass}>
+      <summary className={coachSummaryClass}>
         <Plus
           aria-hidden="true"
           className="size-4 transition-transform group-open:rotate-45"
@@ -406,6 +437,8 @@ function OccurrenceCard({
   const open = occurrence.slots.filter((slot) => slot.assignee === undefined).length;
   const saving = controls.pendingOccurrenceId === occurrence.id;
   const hasFooter = notice !== undefined || saving;
+  const coachControls = board.canManage && !occurrence.cancelled;
+  const assignable = coachControls && occurrence.slots.length > 0 && board.adults.length > 0;
   return (
     <li
       aria-labelledby={`${occurrenceAnchor(occurrence.id)}-title`}
@@ -467,7 +500,6 @@ function OccurrenceCard({
         >
           {occurrence.slots.map((slot) => (
             <SlotRow
-              adults={board.adults}
               canManage={board.canManage}
               controls={controls}
               key={slot.id}
@@ -505,8 +537,18 @@ function OccurrenceCard({
           ) : null}
         </div>
       ) : null}
-      {board.canManage && !occurrence.cancelled ? (
-        <AddSlotForm controls={controls} occurrenceId={occurrence.id} />
+      {coachControls ? (
+        <div
+          className={cn(
+            "flex flex-wrap items-start gap-x-5 border-t border-border py-2.5",
+            cardInset,
+          )}
+        >
+          {assignable ? (
+            <AssignPanel adults={board.adults} controls={controls} occurrence={occurrence} />
+          ) : null}
+          <AddSlotForm controls={controls} occurrenceId={occurrence.id} />
+        </div>
       ) : null}
     </li>
   );
