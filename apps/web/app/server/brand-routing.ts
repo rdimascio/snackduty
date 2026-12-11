@@ -1,5 +1,3 @@
-import { createElement } from "react";
-
 import { lesto } from "@lesto/web";
 import type {
   AnyLestoResponse,
@@ -10,8 +8,7 @@ import type {
   PageDef,
 } from "@lesto/web";
 
-import { BALLPLAYER_APP_PAGE_PATH } from "../ballplayer/app-data";
-import type { BallplayerAppModule, BallplayerAppPage } from "../ballplayer/app-data";
+import type { BallplayerNoticePage } from "../ballplayer/notice";
 import { brandForOrganization, brandOfRequest, staticModulesOfRequest } from "../brand/brand";
 import type { Brand } from "../brand/brand";
 import { COACH_ARTICLE_PATH, COACH_ARTICLES_PATH } from "../coach/articles";
@@ -37,12 +34,10 @@ export type RequestHandle = (
 ) => Promise<LestoResponse>;
 
 export interface BrandPages {
-  readonly ballplayerHome: PageDef<"/">;
+  readonly ballplayerNotice: BallplayerNoticePage;
   readonly coachHome: PageDef<"/">;
   /** Without it the article, sitemap and robots paths are a 404 on the coach host. */
   readonly coachArticles?: CoachArticles;
-  /** The Ballplayer `/app` page; without it the page module is imported on its first request. */
-  readonly ballplayerApp?: BallplayerAppPage;
   /** Without it `/fonts/*` is read from `public/fonts` on disk. */
   readonly fonts?: FontSource;
 }
@@ -70,9 +65,7 @@ const SEE_OTHER = 303;
 
 const FONT_PATH_PREFIX = "/fonts/";
 
-const BALLPLAYER_APP_PATH = "/app";
-
-const BALLPLAYER_INTERNAL_PREFIX = "/__ballplayer/";
+const BALLPLAYER_STYLESHEET_PATH = "/styles.css";
 
 const PLATFORM_PATHS: ReadonlySet<string> = new Set(["/styles.css", "/client.js"]);
 
@@ -99,11 +92,15 @@ function withPrivateNoStore<R extends AnyLestoResponse>(response: R): R {
   return { ...response, headers };
 }
 
-function isBallplayerRoute(method: string, path: string): boolean {
+function isBallplayerNoticeRoute(method: string, path: string): boolean {
   return (
     READ_METHODS.has(method.toUpperCase()) &&
     (BALLPLAYER_PAGE_PATHS.has(path) || path.startsWith(FONT_PATH_PREFIX))
   );
+}
+
+function isBallplayerStylesheet(method: string, path: string): boolean {
+  return READ_METHODS.has(method.toUpperCase()) && path === BALLPLAYER_STYLESHEET_PATH;
 }
 
 function isCoachArticleRoute(path: string, articles: CoachArticles | undefined): boolean {
@@ -129,19 +126,11 @@ function isCoachRoute(
   return bookingOpen && upper === FORM_METHOD && COACH_BOOKING_FORM_PATHS.has(path);
 }
 
-function isBallplayerAppRoute(method: string, path: string): boolean {
-  return READ_METHODS.has(method.toUpperCase()) && path === BALLPLAYER_APP_PATH;
-}
-
-function isBallplayerInternalPath(path: string): boolean {
-  return path.startsWith(BALLPLAYER_INTERNAL_PREFIX);
-}
-
 function isPlatformPath(path: string): boolean {
   return PLATFORM_PATHS.has(path) || PLATFORM_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
-function brandSite(home: PageDef<"/">, fonts: FontSource): Lesto {
+function brandSite<Loaded>(home: PageDef<"/", Loaded>, fonts: FontSource): Lesto {
   return lesto()
     .styles("/styles.css")
     .page("/", home)
@@ -248,11 +237,10 @@ export function withBrandRoutes(
   tenants?: TenantResolver,
 ): RequestHandle {
   const fonts = pages.fonts ?? fontResponse;
-  const ballplayer = brandSite(pages.ballplayerHome, fonts);
+  const ballplayer = brandSite(pages.ballplayerNotice, fonts);
   const coach = coachSite(pages.coachHome, fonts, coachBooking, pages.coachArticles);
   const bookingOpen = coachBooking !== undefined;
   return async (method, path, options) => {
-    if (isBallplayerInternalPath(path)) return notFound;
     const brand = await routedBrand(options?.headers, tenants);
     if (brand === "snackday") return handle(method, path, options);
     if (brand === "coach") {
@@ -261,43 +249,13 @@ export function withBrandRoutes(
       if (isPlatformPath(path)) return handle(method, path, options);
       return notFound;
     }
-    if (isBallplayerRoute(method, path)) {
+    if (isBallplayerNoticeRoute(method, path)) {
       return ballplayer.handle(method.toUpperCase(), path, options);
     }
-    if (isBallplayerAppRoute(method, path)) {
-      return withPrivateNoStore(await handle(method, BALLPLAYER_APP_PAGE_PATH, options));
-    }
-    if (isPlatformPath(path)) return handle(method, path, options);
+    if (isBallplayerStylesheet(method, path)) return handle(method, path, options);
     return notFound;
   };
 }
-
-let ballplayerAppModule: Promise<BallplayerAppModule> | undefined;
-
-function loadBallplayerApp(): Promise<BallplayerAppModule> {
-  ballplayerAppModule ??= import(
-    new URL("../ballplayer/app-page.tsx", import.meta.url).href
-  ) as Promise<BallplayerAppModule>;
-  return ballplayerAppModule;
-}
-
-let loadedBallplayerApp: BallplayerAppPage | undefined;
-
-function loadedPage(): BallplayerAppPage {
-  if (loadedBallplayerApp === undefined) throw new Error("Ballplayer app page is not loaded.");
-  return loadedBallplayerApp;
-}
-
-const ballplayerAppPage: BallplayerAppPage = {
-  component: (data) => createElement(loadedPage().component, data),
-  load: async (c, search) => {
-    loadedBallplayerApp = (await loadBallplayerApp()).ballplayerApp;
-    const load = loadedBallplayerApp.load;
-    if (load === undefined) throw new Error("Ballplayer app page has no loader.");
-    return load(c, search);
-  },
-  metadata: (data) => loadedPage().metadata?.(data) ?? {},
-};
 
 const routedApps = new WeakSet<Lesto>();
 
@@ -309,7 +267,6 @@ export function routeBrands(
 ): Lesto {
   if (routedApps.has(app)) return app;
   routedApps.add(app);
-  app.page(BALLPLAYER_APP_PAGE_PATH, pages.ballplayerApp ?? ballplayerAppPage);
   app.handle = withBrandRoutes(app.handle.bind(app), pages, coachBooking, tenants);
   return app;
 }

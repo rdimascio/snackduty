@@ -10,7 +10,8 @@ import { aesGcmInvitationPayloadCipher } from "./app/lib/server/invitation-sends
 import { reelLessonCatalog } from "./app/lessons/catalog";
 import { routeBrands, secureBrands } from "./app/server/brand-routing";
 import { tenantResolver } from "./app/tenant/tenant";
-import { ballplayerHome } from "./app/ballplayer/home-page";
+import { ballplayerNoticePage } from "./app/ballplayer/notice-page";
+import { devSnackdaySignIn, publicSnackdaySignIn } from "./app/ballplayer/notice";
 import { coachHome } from "./app/coach/home-page";
 import { coachBookingPages } from "./app/coach/book-page";
 import { coachArticlePages } from "./app/coach/article-pages";
@@ -24,7 +25,10 @@ export default async function applicationConfig() {
   if (mode !== "development" && mode !== "staging" && mode !== "production") {
     throw new Error("SNACKDAY_RUNTIME_MODE must be development, staging, or production.");
   }
-  if (mode !== "development") runtimeConfiguration(process.env);
+  const snackdaySignIn =
+    mode === "development"
+      ? devSnackdaySignIn
+      : publicSnackdaySignIn(runtimeConfiguration(process.env).publicBaseUrl);
   const { db: sql } = await openSqlite(env.LESTO_DB);
   const { db, sessions } = await identityServices(sql, {
     mode: mode === "development" ? "development" : "verified",
@@ -68,7 +72,7 @@ export default async function applicationConfig() {
       routeBrands(
         app,
         {
-          ballplayerHome,
+          ballplayerNotice: ballplayerNoticePage(snackdaySignIn),
           coachHome,
           coachArticles: { library: articleLibrary, pages: coachArticlePages(articleLibrary) },
         },

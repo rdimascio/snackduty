@@ -1,5 +1,4 @@
-import { ballplayerApp } from "../app/ballplayer/app-page";
-import { ballplayerHome } from "../app/ballplayer/home-page";
+import { ballplayerNoticePage } from "../app/ballplayer/notice-page";
 import { coachArticlePages } from "../app/coach/article-pages";
 import { coachBookingPages } from "../app/coach/book-page";
 import { coachHome } from "../app/coach/home-page";
@@ -16,8 +15,7 @@ import { routeFiles, routeModules } from "./routes.gen";
 export const edgePageSources: SurfacePageSources = {
   routeFiles,
   routeModules,
-  ballplayerHome,
-  ballplayerApp,
+  ballplayerNoticePage,
   coachHome,
   coachBookingPages,
   coachArticlePages,

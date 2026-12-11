@@ -2,7 +2,8 @@ import type { DiscoveredFile } from "@lesto/router";
 import { applyFileRoutes } from "@lesto/web";
 import type { LoadedFileRoutes, Lesto, PageDef } from "@lesto/web";
 
-import type { BallplayerAppPage } from "../app/ballplayer/app-data";
+import { publicSnackdaySignIn } from "../app/ballplayer/notice";
+import type { BallplayerNoticeFactory } from "../app/ballplayer/notice";
 import { loadCoachArticles } from "../app/coach/articles";
 import type {
   ArticleVisibility,
@@ -22,8 +23,7 @@ export const REMOTE_ARTICLE_VISIBILITY: ArticleVisibility = "published-only";
 export interface SurfacePageSources {
   readonly routeFiles: readonly DiscoveredFile[];
   readonly routeModules: LoadedFileRoutes;
-  readonly ballplayerHome: PageDef<"/">;
-  readonly ballplayerApp?: BallplayerAppPage;
+  readonly ballplayerNoticePage: BallplayerNoticeFactory;
   readonly coachHome: PageDef<"/">;
   readonly coachBookingPages: CoachBookingPages;
   readonly coachArticlePages: (library: CoachArticleLibrary) => CoachArticlePages;
@@ -32,10 +32,14 @@ export interface SurfacePageSources {
   readonly fonts?: FontSource;
 }
 
-/** The file routes plus the brand router, the same on the VM runtime and the Worker. */
+/**
+ * The file routes plus the brand router, the same on the VM runtime and the
+ * Worker. The Ballplayer notice links to Snackday sign-in on `publicBaseUrl`.
+ */
 export function registerSurfacePages(
   app: Lesto,
   sources: SurfacePageSources,
+  publicBaseUrl: URL,
   coachBooking?: CoachBookingServices,
   tenants?: TenantResolver,
 ): Lesto {
@@ -47,13 +51,12 @@ export function registerSurfacePages(
   return routeBrands(
     app,
     {
-      ballplayerHome: sources.ballplayerHome,
+      ballplayerNotice: sources.ballplayerNoticePage(publicSnackdaySignIn(publicBaseUrl)),
       coachHome: sources.coachHome,
       coachArticles: {
         library: articleLibrary,
         pages: sources.coachArticlePages(articleLibrary),
       },
-      ...(sources.ballplayerApp === undefined ? {} : { ballplayerApp: sources.ballplayerApp }),
       ...(sources.fonts === undefined ? {} : { fonts: sources.fonts }),
     },
     coachBooking === undefined ? undefined : { ...coachBooking, pages: sources.coachBookingPages },

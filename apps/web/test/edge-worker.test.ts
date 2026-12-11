@@ -5,6 +5,7 @@ import type { Lesson } from "@snackday/domain";
 import { afterAll, describe, expect, it } from "vitest";
 import { unstable_readConfig } from "wrangler";
 
+import { BALLPLAYER_NOTICE_TITLE } from "../app/ballplayer/notice-page";
 import { applySeed } from "../app/dev/seed-database";
 import { SEED_PERSONAS } from "../app/dev/seed-personas";
 import { staticLessonCatalog } from "../app/lessons/catalog";
@@ -16,7 +17,11 @@ import { staleEdgeModules } from "../edge/manifest-source";
 import { RATE_LIMIT_PERIOD_SECONDS, RATE_LIMITED } from "../edge/rate-limit";
 import { MISSING_ASSETS, openEdgeFixture } from "./support/edge-worker";
 import type { EdgeFixture } from "./support/edge-worker";
-import { MAIN_COACH_POLICY, MAIN_FALLBACK_POLICY } from "./support/frozen-csp";
+import {
+  MAIN_BALLPLAYER_POLICY,
+  MAIN_COACH_POLICY,
+  MAIN_FALLBACK_POLICY,
+} from "./support/frozen-csp";
 import { TEST_VARS } from "./support/worker-vars";
 
 const committedConfig = unstable_readConfig({
@@ -318,12 +323,6 @@ describe("lessons on the Worker", () => {
       "/api/teams/team_seed_falcons/lessons/current",
     );
     expect(anonymous.status).toBe(401);
-
-    const ballplayer = await (
-      await fixture.fetch("ballplayer.co", "/app", { headers: { cookie } })
-    ).text();
-    expect(ballplayer).toContain("No player cards yet");
-    expect(ballplayer).not.toContain("Cards are off");
   });
 
   it("serves no lesson card and no lesson route when SNACKDAY_LESSONS is false", async () => {
@@ -344,11 +343,44 @@ describe("lessons on the Worker", () => {
       },
     );
     expect(route.status).toBe(404);
+  });
+});
 
-    const ballplayer = await (
-      await fixture.fetch("ballplayer.co", "/app", { headers: { cookie } })
-    ).text();
-    expect(ballplayer).toContain("Cards are off");
+describe("the retired Ballplayer host on the Worker", () => {
+  it("serves the notice with a link to sign-in on the configured Snackday origin", async () => {
+    const fixture = await edge();
+
+    const response = await fixture.fetch("ballplayer.co", "/", { redirect: "manual" });
+    const html = await response.text();
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-security-policy")).toBe(MAIN_BALLPLAYER_POLICY);
+    expect(response.headers.get("location")).toBeNull();
+    expect(html).toContain(`>${BALLPLAYER_NOTICE_TITLE}</h1>`);
+    expect(html).toContain(
+      `href="${new URL("/sign-in", TEST_VARS.SNACKDAY_PUBLIC_BASE_URL).href}"`,
+    );
+    expect(html).not.toMatch(/<script\b/iu);
+  });
+
+  it("answers a signed-in parent's /app and card API on the Ballplayer host with the plain 404", async () => {
+    const fixture = await edge({ lessonCatalog: staticLessonCatalog([EDGE_LESSON]) });
+    const cookie = await seededParentCookie(fixture);
+
+    for (const path of [
+      "/app",
+      "/api/teams",
+      "/api/teams/team_seed_falcons/lessons/current",
+      "/dev/sign-in",
+    ]) {
+      const response = await fixture.fetch("ballplayer.co", path, { headers: { cookie } });
+      expect({ path, status: response.status, body: await response.text() }).toEqual({
+        path,
+        status: 404,
+        body: "Not Found",
+      });
+      expect(response.headers.get("content-security-policy")).toBe(MAIN_BALLPLAYER_POLICY);
+    }
   });
 });
 

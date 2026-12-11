@@ -4,7 +4,8 @@ import { openSqlite } from "@lesto/runtime";
 import type { AnyLestoResponse } from "@lesto/web";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
-import { ballplayerHome } from "../app/ballplayer/home-page";
+import { devSnackdaySignIn } from "../app/ballplayer/notice";
+import { ballplayerNoticePage } from "../app/ballplayer/notice-page";
 import { coachHome } from "../app/coach/home-page";
 import { createApplication } from "../app/lib/server/composition";
 import type { EmailMessage } from "../app/lib/server/email";
@@ -15,14 +16,14 @@ import {
 } from "../app/lib/server/identity";
 import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { emailInviteDeliverer } from "../app/lib/server/invite-email";
-import { BALLPLAYER_ORGANIZATION_ID } from "../app/lib/server/organizations";
+import { COACH_ORGANIZATION_ID } from "../app/lib/server/organizations";
 import { routeBrands, secureBrands } from "../app/server/brand-routing";
 import { registerRuntimePages } from "../runtime/web-surface";
 
 const SNACKDAY_HOST = "localhost:3000";
-const BALLPLAYER_HOST = "ballplayer.localhost:3000";
+const COACH_HOST = "coach.localhost:3000";
 const PUBLIC_BASE_URL = new URL("https://snackday.app");
-const BALLPLAYER_PRIMARY_HOST = "ballplayer.co";
+const COACH_PRIMARY_HOST = "dimasciobaseball.com";
 const SECOND_ADULT_EMAIL = "second-adult@snackday.test";
 const sameOrigin = { "sec-fetch-site": "same-origin" };
 
@@ -50,7 +51,10 @@ const application = createApplication({
 });
 const { config, invitationEmail } = application;
 if (invitationEmail === undefined) throw new Error("Invitation email is not configured.");
-const branded = routeBrands(config.app, { ballplayerHome, coachHome });
+const branded = routeBrands(config.app, {
+  ballplayerNotice: ballplayerNoticePage(devSnackdaySignIn),
+  coachHome,
+});
 await registerRuntimePages(branded);
 const app: App = await createApp({ ...config, app: secureBrands(branded) });
 
@@ -116,9 +120,9 @@ async function acceptThrough(link: URL) {
 
 describe("the invitation email link", () => {
   it("opens on the team organization's primary host and accepts there", async () => {
-    const link = await invitedLink(BALLPLAYER_HOST);
+    const link = await invitedLink(COACH_HOST);
 
-    expect(link.origin).toBe(`https://${BALLPLAYER_PRIMARY_HOST}`);
+    expect(link.origin).toBe(`https://${COACH_PRIMARY_HOST}`);
     expect(link.pathname).toBe("/invite");
     const accepted = await acceptThrough(link);
     expect(accepted.status).toBe(200);
@@ -128,7 +132,7 @@ describe("the invitation email link", () => {
           "SELECT teams.organization_id FROM adult_memberships JOIN teams ON teams.id = adult_memberships.team_id WHERE adult_memberships.person_id = ?",
         )
         .get([DEV_PERSONAS["second-adult"].personId]),
-    ).toEqual({ organization_id: BALLPLAYER_ORGANIZATION_ID });
+    ).toEqual({ organization_id: COACH_ORGANIZATION_ID });
   });
 
   it("keeps the configured public base URL for a Snackday team", async () => {

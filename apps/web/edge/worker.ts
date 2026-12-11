@@ -201,7 +201,13 @@ async function buildEdgeApplication(
       : { lessonRequestDelivery: { transport, to: configuration.coachRequestTo } }),
   });
   const tenants = tenantResolver(db);
-  registerSurfacePages(application.config.app, edgePageSources, application.coachBooking, tenants);
+  registerSurfacePages(
+    application.config.app,
+    edgePageSources,
+    configuration.publicBaseUrl,
+    application.coachBooking,
+    tenants,
+  );
   const { secure, ...config } = application.config;
   const kernel = await createApp({ ...config, migrations: "skip", durable: false, secure: false });
   const browserSecurity = secure === undefined || secure === false ? [] : secureStack(secure);

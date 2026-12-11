@@ -21,7 +21,8 @@ import { COACH_LEARN_URL } from "../app/coach/content";
 import { coachHome } from "../app/coach/home-page";
 import { MarkdownError, parseMarkdown } from "../app/coach/markdown";
 import { coachRobotsTxt, coachSitemapXml } from "../app/coach/sitemap";
-import { ballplayerHome } from "../app/ballplayer/home-page";
+import { devSnackdaySignIn } from "../app/ballplayer/notice";
+import { ballplayerNoticePage } from "../app/ballplayer/notice-page";
 import { withBrandRoutes, withBrandSecurity } from "../app/server/brand-routing";
 import {
   BALLPLAYER_CONTENT_SECURITY_POLICY,
@@ -278,7 +279,7 @@ function fixtureRouter(visibility: ArticleVisibility) {
   return {
     handle: withBrandSecurity(
       withBrandRoutes(() => Promise.resolve(fallthrough), {
-        ballplayerHome,
+        ballplayerNotice: ballplayerNoticePage(devSnackdaySignIn),
         coachHome,
         coachArticles: { library, pages: coachArticlePages(library) },
       }),

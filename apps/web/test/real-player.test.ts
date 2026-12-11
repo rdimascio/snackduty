@@ -3,8 +3,6 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 import type { Card } from "@snackday/skill-engine";
 import { describe, expect, it } from "vitest";
 
-import { ballplayerApp } from "../app/ballplayer/app-page";
-import type { BallplayerAppData } from "../app/ballplayer/app-data";
 import { PlayerCard } from "../app/ballplayer/player-card";
 import {
   ballplayerAreas,
@@ -56,10 +54,6 @@ function player(viewer: ReadablePlayer["viewer"], value: Card = card): ReadableP
     viewer,
     card: value,
   };
-}
-
-function renderPage(data: BallplayerAppData): string {
-  return render(createElement(ballplayerApp.component, data));
 }
 
 describe("ballplayerAreas", () => {
@@ -142,54 +136,5 @@ describe("ballplayerCard", () => {
 
     expect(html).not.toContain("<footer");
     expect(html).not.toContain("streak");
-  });
-});
-
-describe("the Ballplayer /app page states", () => {
-  it("shows the server without data as unavailable", () => {
-    expect(renderPage({ state: "unavailable" })).toContain("No player data");
-  });
-
-  it("says web sign-in is not available when the server has no dev sign-in", () => {
-    const html = renderPage({ state: "signed-out", devSignIn: false });
-
-    expect(html).toContain("Sign-in coming soon");
-    expect(html).not.toContain("Development sign-in");
-  });
-
-  it("offers the dev sign-in on a development server", () => {
-    const html = renderPage({ state: "signed-out", devSignIn: true });
-
-    expect(html).toContain("Development sign-in");
-    expect(html).toContain("Sign in as Cole Cocoach (co-coach)");
-  });
-
-  it("shows the error state with a reload link", () => {
-    const html = renderPage({ state: "error", adultName: "Development Adult" });
-
-    expect(html).toContain('role="alert"');
-    expect(html).toContain("Cards did not load");
-    expect(html).toContain('href="/app"');
-  });
-
-  it("shows when player cards are turned off", () => {
-    expect(renderPage({ state: "cards-off", adultName: "Development Adult" })).toContain(
-      "Cards are off",
-    );
-  });
-
-  it("shows the empty state for an adult with no readable cards", () => {
-    const html = renderPage({ state: "empty", adultName: "Development Adult" });
-
-    expect(html).toContain("No player cards yet");
-    expect(html).toContain("Sign out");
-  });
-
-  it("declares a private, unindexed page", () => {
-    expect(ballplayerApp.metadata?.({ state: "unavailable" })).toEqual({
-      title: "Player cards — Ballplayer",
-      description: "Your players' Ballplayer cards.",
-      meta: [{ name: "robots", content: "noindex, nofollow" }],
-    });
   });
 });

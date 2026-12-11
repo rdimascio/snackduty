@@ -4,7 +4,12 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { cardTier } from "../app/ballplayer/card-tier";
-import { ballplayerHome } from "../app/ballplayer/home-page";
+import { publicSnackdaySignIn } from "../app/ballplayer/notice";
+import {
+  BALLPLAYER_NOTICE_TEXT,
+  BALLPLAYER_NOTICE_TITLE,
+  ballplayerNoticePage,
+} from "../app/ballplayer/notice-page";
 import { PlayerCard } from "../app/ballplayer/player-card";
 import { samplePlayer } from "../app/ballplayer/sample-player";
 import { findThirdPartyRisks, hasInlineStyle } from "./support/third-party";
@@ -46,13 +51,28 @@ describe("PlayerCard", () => {
   });
 });
 
-describe("the Ballplayer landing page definition", () => {
-  it("declares Ballplayer metadata", () => {
-    expect(ballplayerHome.metadata?.(undefined)).toEqual({
-      title: "Ballplayer",
-      description: "Train like a ballplayer.",
+describe("the Ballplayer notice page definition", () => {
+  const notice = ballplayerNoticePage(publicSnackdaySignIn(new URL("https://snackday.test")));
+
+  it("declares the notice metadata", () => {
+    expect(notice.metadata?.({ signInHref: "https://snackday.test/sign-in" })).toEqual({
+      title: "Ballplayer is part of Snackday now",
+      description: BALLPLAYER_NOTICE_TEXT,
       links: [{ rel: "canonical", href: "/" }],
     });
+  });
+
+  it("renders the notice, one link to Snackday sign-in, and no card, form or script", () => {
+    const Notice = notice.component;
+    const html = render(<Notice signInHref="https://snackday.test/sign-in" />);
+
+    expect(html).toContain(BALLPLAYER_NOTICE_TITLE);
+    expect([...html.matchAll(/<a\b[^>]*href="([^"]*)"/gu)].map(([, href]) => href)).toEqual([
+      "https://snackday.test/sign-in",
+    ]);
+    expect(html).not.toContain("player-card");
+    expect(html).not.toMatch(/<(script|form|button|input)\b/u);
+    expect(hasInlineStyle(html)).toBe(false);
   });
 });
 

@@ -136,7 +136,12 @@ export async function openRuntimeApplication(
           }),
     });
     const tenants = tenantResolver(db);
-    await registerRuntimePages(application.config.app, application.coachBooking, tenants);
+    await registerRuntimePages(
+      application.config.app,
+      application.coachBooking,
+      tenants,
+      configuration.publicBaseUrl,
+    );
     const kernel = await (adapters.createKernelApplication ?? createApp)({
       ...application.config,
       dialect: database.dialect,
