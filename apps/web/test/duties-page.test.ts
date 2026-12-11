@@ -655,10 +655,18 @@ describe("duties board island against the real API", () => {
 
     const gameCard = container.querySelector(`#duty-occurrence-${fixture.gameId}`);
     if (gameCard === null) throw new Error("Game card is missing.");
-    const assignForm = gameCard.querySelector('form[aria-label="Assign Snacks"]');
+    expect(gameCard.querySelectorAll("form[aria-label^='Assign']")).toHaveLength(1);
+    expect(practiceCard.querySelectorAll("form[aria-label^='Assign']")).toHaveLength(1);
+    const assignForm = gameCard.querySelector('form[aria-label="Assign a duty for Saturday game"]');
     if (!(assignForm instanceof window.HTMLFormElement)) throw new Error("Assign form is missing.");
-    const select = assignForm.querySelector("select") as HTMLSelectElement;
-    select.value = PARENT_ID;
+    const slotSelect = assignForm.querySelector('select[name="slotId"]') as HTMLSelectElement;
+    const adultSelect = assignForm.querySelector(
+      'select[name="assigneePersonId"]',
+    ) as HTMLSelectElement;
+    expect(assignForm.querySelector(`label[for="${slotSelect.id}"]`)?.textContent).toBe("Duty");
+    expect(assignForm.querySelector(`label[for="${adultSelect.id}"]`)?.textContent).toBe("Adult");
+    slotSelect.value = fixture.snackSlotId;
+    adultSelect.value = PARENT_ID;
     await act(async () => {
       assignForm.requestSubmit();
     });
