@@ -89,8 +89,32 @@ export type ReelParseResult<T> = { readonly ok: true; readonly value: T } | Reel
 
 export type ReelQuizSkills = Readonly<Record<string, string>>;
 
+export interface EpisodeCaption {
+  readonly lang: string;
+  readonly label: string;
+  readonly url: string;
+}
+
+export interface EpisodeTranscriptLine {
+  readonly who: string;
+  readonly text: string;
+}
+
+/** The validated manifest media an episode streams through the same-origin media routes. */
+export interface EpisodeMedia {
+  readonly video: string;
+  readonly captions: readonly EpisodeCaption[];
+  readonly transcript: readonly EpisodeTranscriptLine[];
+  readonly skills: readonly string[];
+}
+
 export type ReelEpisodeResult =
-  | { readonly ok: true; readonly value: Lesson; readonly quizSkills: ReelQuizSkills }
+  | {
+      readonly ok: true;
+      readonly value: Lesson;
+      readonly quizSkills: ReelQuizSkills;
+      readonly media: EpisodeMedia;
+    }
   | ReelParseFailure;
 
 function contractOf(input: unknown): unknown {
@@ -103,7 +127,7 @@ export function parseReelEpisode(input: unknown): ReelEpisodeResult {
   if (contractOf(input) !== REEL_EPISODE_CONTRACT) return { ok: false, reason: "wrong_contract" };
   const parsed = reelEpisodeSchema.safeParse(input);
   if (!parsed.success) return { ok: false, reason: "invalid" };
-  const { series, episode, media, quiz } = parsed.data;
+  const { series, episode, media, quiz, transcript, skills } = parsed.data;
   const lesson = lessonSchema.safeParse({
     seriesId: series.id,
     seriesTitle: series.title,
@@ -127,6 +151,12 @@ export function parseReelEpisode(input: unknown): ReelEpisodeResult {
     ok: true,
     value: lesson.data,
     quizSkills: Object.fromEntries(quiz.map((item) => [item.id, item.skill])),
+    media: {
+      video: media.video,
+      captions: media.captions.map(({ lang, label, url }) => ({ lang, label, url })),
+      transcript: transcript.map(({ who, text }) => ({ who, text })),
+      skills,
+    },
   };
 }
 

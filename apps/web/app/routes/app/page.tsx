@@ -149,8 +149,9 @@ function answerPlayers(
 }
 
 function cardEntries(cards: readonly PlayerCard[]): PlayerCardEntry[] {
-  return cards.map(({ participantId, label, card }) => ({
+  return cards.map(({ participantId, teamId, label, card }) => ({
     participantId,
+    teamId,
     label,
     overall: card.overall,
     areas: card.areas.map(({ area, rating }) => ({ area, rating })),

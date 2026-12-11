@@ -64,6 +64,7 @@ import { registerTeamReadRoutes } from "./team-reads";
 import { addSeasonLessonAgeBand, createTeamsAndSeasons, registerTeamRoutes } from "./teams";
 import { createLessonAnswers, lessonServices, registerLessonRoutes } from "../../lessons/lessons";
 import type { LessonOptions } from "../../lessons/lessons";
+import { registerLessonMediaRoutes } from "../../lessons/lesson-media";
 import { registerSkillCardRoutes } from "../../skills/skill-card";
 import { createSkillEvents } from "../../skills/skill-events";
 import {
@@ -206,7 +207,12 @@ function registerLessonSurface(app: Lesto, options: ApplicationOptions): Lesto {
   if (options.lessons?.enabled !== true) return app;
   const services = lessonServices(options.db, options.clock, options.lessons);
   return registerSkillCardRoutes(
-    registerLessonRoutes(app, options.sessions, services),
+    registerLessonMediaRoutes(
+      registerLessonRoutes(app, options.sessions, services),
+      options.sessions,
+      services,
+      options.lessons.mediaFetch,
+    ),
     options.sessions,
     services,
   );

@@ -505,7 +505,10 @@ describe("/app/roster/:participantId player card", () => {
     const owner = await cardPage(app, ownerCookie, casey, teamId);
     expect(owner.status).toBe(200);
     expect(owner.html).toContain("Casey Kid");
-    expect(owner.html).toContain('<span class="text-muted-foreground">Overall </span>');
+    expect(owner.html).toContain('aria-label="Player card for Casey Kid"');
+    expect(owner.html).toMatch(/class="player-card tier-[a-z]+ /u);
+    expect(owner.html).toContain("Coach view · Read only");
+    expect(owner.html).not.toContain("ballplayer.");
     expect(owner.html).toContain(`href="/app/roster?team=${teamId}"`);
     expect(owner.html).not.toContain("<button");
 
@@ -523,22 +526,40 @@ describe("/app/roster/:participantId player card", () => {
     const own = await cardPage(app, parentCookie, casey, teamId);
     expect(own.status).toBe(200);
     expect(own.html).toContain("Casey Kid");
+    expect(own.html).toContain("Your player");
+    expect(own.html).not.toContain("Read only");
 
     const other = await cardPage(app, parentCookie, rowan, teamId);
     expect(other.status).toBe(404);
     expect(other.html).not.toContain("Rowan Kid");
   });
 
-  it("answers a stranger and a request without a team 404", async () => {
+  it("answers a stranger 404 with or without a team", async () => {
     const ownerCookie = await signIn(app);
     const { teamId, casey } = await seedComets(app, ownerCookie);
     const strangerCookie = await signIn(app, "second-adult");
 
-    const stranger = await cardPage(app, strangerCookie, casey, teamId);
-    expect(stranger.status).toBe(404);
-    expect(stranger.html).not.toContain("Casey Kid");
+    for (const team of [teamId, undefined]) {
+      const stranger = await cardPage(app, strangerCookie, casey, team);
+      expect(stranger.status).toBe(404);
+      expect(stranger.html).not.toContain("Casey Kid");
+    }
+  });
 
-    expect((await cardPage(app, ownerCookie, casey)).status).toBe(404);
+  it("finds the team and season of a card opened without a team, through the same card read rule", async () => {
+    const ownerCookie = await signIn(app);
+    const { teamId, seasonId, casey, rowan } = await seedComets(app, ownerCookie);
+    const parentCookie = await joinAsSecondAdult(app, ownerCookie, teamId, casey);
+
+    const owner = await cardPage(app, ownerCookie, casey);
+    expect(owner.status).toBe(200);
+    expect(owner.html).toContain("Casey Kid");
+    expect(backToRosterHref(owner.html)).toBe(`/app/roster?team=${teamId}&season=${seasonId}`);
+
+    expect((await cardPage(app, parentCookie, casey)).status).toBe(200);
+    const other = await cardPage(app, parentCookie, rowan);
+    expect(other.status).toBe(404);
+    expect(other.html).not.toContain("Rowan Kid");
   });
 
   it("returns to the season the card was opened from", async () => {

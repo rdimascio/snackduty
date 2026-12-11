@@ -31,6 +31,12 @@ export interface LessonEpisode {
   readonly slug: string;
 }
 
+export interface QuizEpisode extends LessonEpisode {
+  readonly quiz: readonly Pick<LessonAnswerPrompt, "id">[];
+}
+
+export const LESSONS_HREF = "/app/lessons";
+
 export interface LessonPathEntry extends LessonEpisode {
   readonly number: number;
   readonly title: string;
@@ -130,7 +136,7 @@ export function mergeLessonAnswer(
   return [...answers.filter((entry) => !sameAnswerSlot(entry, result)), result];
 }
 
-function answerFor(
+export function answerFor(
   answers: readonly LessonAnswerResult[],
   participantId: string | undefined,
   episode: LessonEpisode,
@@ -145,8 +151,8 @@ function answerFor(
   );
 }
 
-function episodeDone(
-  lesson: LessonPathEntry,
+export function episodeDone(
+  lesson: QuizEpisode,
   answers: readonly LessonAnswerResult[],
   participantId: string | undefined,
 ): boolean {
@@ -156,7 +162,7 @@ function episodeDone(
 }
 
 export function episodeStates(
-  lessons: readonly LessonPathEntry[],
+  lessons: readonly QuizEpisode[],
   answers: readonly LessonAnswerResult[],
   participantId: string | undefined,
 ): EpisodeState[] {
@@ -170,11 +176,11 @@ export function episodeStates(
 
 export const episodeKey = (episode: LessonEpisode): string => `${episode.seriesId}/${episode.slug}`;
 
-export function selectedEpisode(
-  lessons: readonly LessonPathEntry[],
+export function selectedEpisode<T extends QuizEpisode>(
+  lessons: readonly T[],
   states: readonly EpisodeState[],
   chosenKey: string | undefined,
-): LessonPathEntry | undefined {
+): T | undefined {
   const chosen = lessons.findIndex((lesson) => episodeKey(lesson) === chosenKey);
   if (chosen !== -1 && states[chosen] !== "locked") return lessons[chosen];
   const next = states.indexOf("next");
@@ -242,9 +248,7 @@ function EpisodeHeader({ lesson }: { lesson: LessonPathEntry }): ReactNode {
         </h3>
         <a
           className={buttonClass("primary", "lg", "mt-4 w-full sm:w-auto sm:px-7")}
-          href={lesson.pageUrl}
-          rel="noopener noreferrer"
-          target="_blank"
+          href={LESSONS_HREF}
         >
           <Play aria-hidden="true" className="size-4.5 fill-current" strokeWidth={2.25} />
           Watch

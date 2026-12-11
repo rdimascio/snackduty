@@ -2,7 +2,7 @@ import type { Lesson } from "@snackday/domain";
 
 import type { Clock } from "../lib/server/application-contracts";
 import { parseReelCatalog, parseReelEpisode } from "./reel-contract";
-import type { ReelQuizSkills } from "./reel-contract";
+import type { EpisodeMedia, ReelQuizSkills } from "./reel-contract";
 
 export const REEL_CATALOG_URL = "https://learn.dimasciobaseball.com/episodes.json";
 const CATALOG_TTL_MS = 5 * 60 * 1_000;
@@ -14,17 +14,31 @@ type LessonKey = Pick<Lesson, "seriesId" | "slug">;
 export interface LessonCatalog {
   load(): Promise<readonly Lesson[]>;
   reelSkill(lesson: LessonKey, quizId: string): string | undefined;
+  episodeMedia(lesson: LessonKey): EpisodeMedia | undefined;
 }
 
 export interface CatalogEpisode {
   readonly lesson: Lesson;
   readonly quizSkills?: ReelQuizSkills;
+  readonly media?: EpisodeMedia;
 }
 
 export type JsonFetcher = (url: string) => Promise<unknown>;
 
 function episodeKey(lesson: LessonKey): string {
   return `${lesson.seriesId}/${lesson.slug}`;
+}
+
+function episodeMediaLookup() {
+  const byEpisode = new Map<string, EpisodeMedia>();
+  return {
+    remember(lesson: LessonKey, media: EpisodeMedia) {
+      byEpisode.set(episodeKey(lesson), media);
+    },
+    episodeMedia(lesson: LessonKey): EpisodeMedia | undefined {
+      return byEpisode.get(episodeKey(lesson));
+    },
+  };
 }
 
 function quizSkillLookup() {
@@ -44,12 +58,18 @@ function quizSkillLookup() {
 
 export function staticLessonCatalog(entries: readonly (Lesson | CatalogEpisode)[]): LessonCatalog {
   const skills = quizSkillLookup();
+  const media = episodeMediaLookup();
   const lessons = entries.map((entry) => {
     if (!("lesson" in entry)) return entry;
     if (entry.quizSkills !== undefined) skills.remember(entry.lesson, entry.quizSkills);
+    if (entry.media !== undefined) media.remember(entry.lesson, entry.media);
     return entry.lesson;
   });
-  return { load: () => Promise.resolve(lessons), reelSkill: skills.reelSkill };
+  return {
+    load: () => Promise.resolve(lessons),
+    reelSkill: skills.reelSkill,
+    episodeMedia: media.episodeMedia,
+  };
 }
 
 async function fetchJson(url: string): Promise<unknown> {
@@ -74,6 +94,7 @@ export function reelLessonCatalog(options: {
   const fetcher = options.fetchJson ?? fetchJson;
   const manifests = new Map<string, Lesson>();
   const skills = quizSkillLookup();
+  const media = episodeMediaLookup();
   let cached: { readonly lessons: readonly Lesson[]; readonly expiresAt: number } | undefined;
 
   async function manifest(url: string): Promise<Lesson | undefined> {
@@ -87,6 +108,7 @@ export function reelLessonCatalog(options: {
       }
       manifests.set(url, parsed.value);
       skills.remember(parsed.value, parsed.quizSkills);
+      media.remember(parsed.value, parsed.media);
       return parsed.value;
     } catch {
       logCatalogIssue("lessons.manifest_unavailable", url);
@@ -120,6 +142,7 @@ export function reelLessonCatalog(options: {
 
   return {
     reelSkill: skills.reelSkill,
+    episodeMedia: media.episodeMedia,
     load() {
       const now = options.clock();
       if (cached !== undefined && cached.expiresAt > now) return Promise.resolve(cached.lessons);

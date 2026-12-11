@@ -53,6 +53,7 @@ import type { TeamScope } from "../lib/server/teams";
 import { isForeignKeyViolation } from "../lib/server/unique-violation";
 import { checkPassedInsert } from "../skills/skill-events";
 import type { LessonCatalog } from "./catalog";
+import type { MediaFetch } from "./lesson-media";
 
 export interface LessonProgressAnswer extends LessonAnswerRecord {
   readonly feedback: string;
@@ -115,6 +116,8 @@ export interface LessonServices {
 export interface LessonOptions {
   readonly enabled: boolean;
   readonly catalog: LessonCatalog;
+  /** The upstream fetch behind the same-origin media routes; unset, the global `fetch`. */
+  readonly mediaFetch?: MediaFetch;
 }
 
 const lessonServicesKey = "snackday.lessons";
@@ -442,6 +445,25 @@ export type LessonResult<T> =
       readonly status: 400 | 401 | 404;
       readonly error: string;
     };
+
+/**
+ * The episode of the team's lesson path the actor may read, by the same team
+ * access and path rule as the lesson card; undefined when either refuses.
+ */
+export async function teamPathLesson(
+  services: LessonServices,
+  personId: string,
+  scope: TeamScope,
+  episode: Pick<Lesson, "seriesId" | "slug">,
+): Promise<Lesson | undefined> {
+  const lessons = await services.catalog.load();
+  const access = await teamAccess(services.db, scope, personId);
+  if (access === undefined) return undefined;
+  const team = await teamLessonPath(lessons, services.db, access.team.id);
+  return team?.path.find(
+    (lesson) => lesson.seriesId === episode.seriesId && lesson.slug === episode.slug,
+  );
+}
 
 const unauthenticated = { ok: false, status: 401, error: "authentication required" } as const;
 const teamNotFound = { ok: false, status: 404, error: "team not found" } as const;

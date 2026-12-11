@@ -762,6 +762,8 @@ describe("player card on /app", () => {
     expect(html).toContain('aria-label="Player card"');
     expect(html.indexOf('aria-label="Lessons"')).toBeLessThan(html.indexOf("Player card"));
     expect(html).toContain("Casey Kid");
+    expect(html).toContain(`href="/app/roster/${casey}?team=`);
+    expect(html).not.toContain("ballplayer.");
     expect(html).toMatch(
       new RegExp(`<span class="font-display text-4xl[^"]*">${card.overall}</span>`, "u"),
     );

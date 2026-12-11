@@ -18,16 +18,17 @@ import * as route12 from "../app/routes/(marketing)/privacy/page";
 import * as route13 from "../app/routes/app/page";
 import * as route14 from "../app/routes/app/account/page";
 import * as route15 from "../app/routes/app/duties/page";
-import * as route16 from "../app/routes/app/roster/page";
-import * as route17 from "../app/routes/app/roster/[participantId]/page";
-import * as route18 from "../app/routes/app/schedule/page";
-import * as route19 from "../app/routes/app/schedule/events/[occurrenceId]/page";
-import * as route20 from "../app/routes/app/schedule/export/page";
-import * as route21 from "../app/routes/app/schedule/new/page";
-import * as route22 from "../app/routes/app/schedule/series/[seriesId]/edit/page";
-import * as route23 from "../app/routes/app/team/page";
-import * as route24 from "../app/routes/invite/page";
-import * as route25 from "../app/routes/sign-in/page";
+import * as route16 from "../app/routes/app/lessons/page";
+import * as route17 from "../app/routes/app/roster/page";
+import * as route18 from "../app/routes/app/roster/[participantId]/page";
+import * as route19 from "../app/routes/app/schedule/page";
+import * as route20 from "../app/routes/app/schedule/events/[occurrenceId]/page";
+import * as route21 from "../app/routes/app/schedule/export/page";
+import * as route22 from "../app/routes/app/schedule/new/page";
+import * as route23 from "../app/routes/app/schedule/series/[seriesId]/edit/page";
+import * as route24 from "../app/routes/app/team/page";
+import * as route25 from "../app/routes/invite/page";
+import * as route26 from "../app/routes/sign-in/page";
 
 export const routeFiles: readonly DiscoveredFile[] = [
   { kind: "error", segments: [] },
@@ -46,6 +47,7 @@ export const routeFiles: readonly DiscoveredFile[] = [
   { kind: "page", segments: ["app"] },
   { kind: "page", segments: ["app","account"] },
   { kind: "page", segments: ["app","duties"] },
+  { kind: "page", segments: ["app","lessons"] },
   { kind: "page", segments: ["app","roster"] },
   { kind: "page", segments: ["app","roster","[participantId]"] },
   { kind: "page", segments: ["app","schedule"] },
@@ -75,14 +77,15 @@ export const routeModules: LoadedFileRoutes = new Map<string, LoadedRouteModule>
   ["page:app", route13 as LoadedRouteModule],
   ["page:app/account", route14 as LoadedRouteModule],
   ["page:app/duties", route15 as LoadedRouteModule],
-  ["page:app/roster", route16 as LoadedRouteModule],
-  ["page:app/roster/[participantId]", route17 as LoadedRouteModule],
-  ["page:app/schedule", route18 as LoadedRouteModule],
-  ["page:app/schedule/events/[occurrenceId]", route19 as LoadedRouteModule],
-  ["page:app/schedule/export", route20 as LoadedRouteModule],
-  ["page:app/schedule/new", route21 as LoadedRouteModule],
-  ["page:app/schedule/series/[seriesId]/edit", route22 as LoadedRouteModule],
-  ["page:app/team", route23 as LoadedRouteModule],
-  ["page:invite", route24 as LoadedRouteModule],
-  ["page:sign-in", route25 as LoadedRouteModule],
+  ["page:app/lessons", route16 as LoadedRouteModule],
+  ["page:app/roster", route17 as LoadedRouteModule],
+  ["page:app/roster/[participantId]", route18 as LoadedRouteModule],
+  ["page:app/schedule", route19 as LoadedRouteModule],
+  ["page:app/schedule/events/[occurrenceId]", route20 as LoadedRouteModule],
+  ["page:app/schedule/export", route21 as LoadedRouteModule],
+  ["page:app/schedule/new", route22 as LoadedRouteModule],
+  ["page:app/schedule/series/[seriesId]/edit", route23 as LoadedRouteModule],
+  ["page:app/team", route24 as LoadedRouteModule],
+  ["page:invite", route25 as LoadedRouteModule],
+  ["page:sign-in", route26 as LoadedRouteModule],
 ]);

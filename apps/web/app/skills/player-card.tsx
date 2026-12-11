@@ -1,6 +1,9 @@
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 
+import { ChevronRight } from "lucide-react";
+
+import { cardTier } from "../ballplayer/card-tier";
 import { cn } from "../lib/utils";
 import { applyPlayerCardUpdate, subscribePlayerCardUpdates } from "./player-card-updates";
 
@@ -14,6 +17,8 @@ export interface PlayerCardEntry {
   readonly label: string;
   readonly overall: number;
   readonly areas: readonly PlayerCardArea[];
+  readonly teamId?: string;
+  readonly seasonId?: string;
 }
 
 const areaLabels: Readonly<Record<string, string>> = {
@@ -37,6 +42,17 @@ export const NOT_STARTED_TEXT = "Not started";
 
 export function areaRatingText(rating: number): string {
   return rating > 0 ? String(rating) : NOT_STARTED_TEXT;
+}
+
+export function playerCardPageHref(player: PlayerCardEntry): string {
+  const query = new URLSearchParams();
+  if (player.teamId !== undefined) query.set("team", player.teamId);
+  if (player.teamId !== undefined && player.seasonId !== undefined) {
+    query.set("season", player.seasonId);
+  }
+  const path = `/app/roster/${encodeURIComponent(player.participantId)}`;
+  const search = query.toString();
+  return search === "" ? path : `${path}?${search}`;
 }
 
 const TOP_RATING = 99;
@@ -76,30 +92,52 @@ function startedCount(areas: readonly PlayerCardArea[]): number {
   return areas.filter((entry) => entry.rating > 0).length;
 }
 
-function AreaRow({ entry }: { entry: PlayerCardArea }): ReactNode {
+interface AreaRowTone {
+  readonly row: string;
+  readonly label: string;
+  readonly rating: string;
+  readonly notStarted: string;
+  readonly track: string;
+  readonly emptyTrack: string;
+  readonly fill: string;
+}
+
+const lightRow: AreaRowTone = {
+  row: "gap-3",
+  label: "text-sm font-medium",
+  rating: "text-sm font-display font-bold",
+  notStarted: "text-[0.8125rem] text-muted-foreground",
+  track: "h-2 bg-accent",
+  emptyTrack: "h-2 border border-dashed border-input",
+  fill: "bg-linear-to-r from-primary/75 to-primary",
+};
+
+const collectibleRow: AreaRowTone = {
+  row: "gap-2",
+  label: "min-w-0 truncate text-xs font-medium text-chalk/85 sm:text-[0.8125rem]",
+  rating: "font-display text-base font-extrabold leading-none text-chalk",
+  notStarted: "text-[0.6875rem] text-muted-foreground",
+  track: "h-1.5 bg-white/10",
+  emptyTrack: "h-1.5 border border-dashed border-white/15",
+  fill: "bg-linear-to-r from-(--tier-2) to-(--tier-1)",
+};
+
+function AreaRow({ entry, tone }: { entry: PlayerCardArea; tone: AreaRowTone }): ReactNode {
   const started = entry.rating > 0;
   return (
-    <div className="relative flex items-baseline justify-between gap-3 pb-3.5">
-      <dt className="text-sm font-medium">{areaLabel(entry.area)}</dt>
-      <dd
-        className={cn(
-          "text-sm tabular-nums",
-          started ? "font-display font-bold" : "text-[0.8125rem] text-muted-foreground",
-        )}
-      >
+    <div className={cn("relative flex items-baseline justify-between pb-3.5", tone.row)}>
+      <dt className={tone.label}>{areaLabel(entry.area)}</dt>
+      <dd className={cn("shrink-0 tabular-nums", started ? tone.rating : tone.notStarted)}>
         {areaRatingText(entry.rating)}
         <span
           aria-hidden="true"
           className={cn(
-            "absolute inset-x-0 bottom-0 h-2 overflow-hidden rounded-full",
-            started ? "bg-accent" : "border border-dashed border-input",
+            "absolute inset-x-0 bottom-0 overflow-hidden rounded-full",
+            started ? tone.track : tone.emptyTrack,
           )}
         >
           <span
-            className={cn(
-              "block h-full rounded-full bg-linear-to-r from-primary/75 to-primary",
-              barWidthClass(entry.rating),
-            )}
+            className={cn("block h-full rounded-full", tone.fill, barWidthClass(entry.rating))}
           />
         </span>
       </dd>
@@ -107,48 +145,62 @@ function AreaRow({ entry }: { entry: PlayerCardArea }): ReactNode {
   );
 }
 
-function OverallTile({ overall }: { overall: number }): ReactNode {
+function CollectibleTile({ player }: { player: PlayerCardEntry }): ReactNode {
+  const tier = cardTier(player.overall);
   return (
-    <p className="flex min-w-20 shrink-0 flex-col items-center rounded-2xl bg-card px-3 py-2 text-xs font-semibold shadow-card">
-      <span className="text-muted-foreground">Overall </span>
-      <span className="font-display text-4xl font-bold leading-tight tracking-tight tabular-nums">
-        {overall}
-      </span>
-    </p>
+    <li className={`card-surface player-card player-tile tier-${tier} relative`}>
+      <div className="card-face relative isolate flex h-full flex-col overflow-hidden px-5 pt-5 pb-3">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 pt-1">
+            <p className="font-display text-[1.75rem] leading-[0.95] font-extrabold tracking-wide break-words uppercase">
+              <a
+                aria-label={`Open ${player.label}'s player card`}
+                className="tile-link focus-visible:outline-none"
+                href={playerCardPageHref(player)}
+              >
+                {player.label}
+              </a>
+            </p>
+            <span aria-hidden="true" className="mt-2.5 flex items-center gap-1.5">
+              <span className="tier-badge block h-1.5 w-9 rounded-full" />
+              <ChevronRight className="size-4 text-(--tier-1)" strokeWidth={2.5} />
+            </span>
+          </div>
+          <p className="flex shrink-0 flex-col items-end text-[0.6875rem] font-bold tracking-[0.2em] uppercase">
+            <span className="text-muted-foreground">Overall </span>
+            <span className="font-display text-4xl foil-text mt-1 text-[3.25rem]! leading-[0.85] font-extrabold tracking-normal tabular-nums">
+              {player.overall}
+            </span>
+          </p>
+        </div>
+        {player.areas.length === 0 ? null : (
+          <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-2.5 border-t border-white/10 pt-4">
+            {player.areas.map((entry) => (
+              <AreaRow entry={entry} key={entry.area} tone={collectibleRow} />
+            ))}
+          </dl>
+        )}
+      </div>
+    </li>
   );
 }
 
-function PlayerCardItem({
-  player,
-  showName,
-}: {
-  player: PlayerCardEntry;
-  showName: boolean;
-}): ReactNode {
+function SkillBreakdown({ player }: { player: PlayerCardEntry }): ReactNode {
   const started = startedCount(player.areas);
   return (
     <li className="@container overflow-hidden rounded-2xl border border-border bg-card shadow-card">
-      <div className="flex items-center justify-between gap-4 bg-sun/40 px-4 py-4 sm:px-5">
-        <div className="min-w-0">
-          {showName ? (
-            <p className="truncate font-display text-xl font-bold tracking-tight">{player.label}</p>
-          ) : (
-            <>
-              <p className="font-display text-lg font-bold tracking-tight">Skills</p>
-              <p className="mt-0.5 text-[0.8125rem] tabular-nums text-sun-foreground">
-                {player.areas.length === 0
-                  ? "Nothing scored yet"
-                  : `${started} of ${player.areas.length} started`}
-              </p>
-            </>
-          )}
-        </div>
-        <OverallTile overall={player.overall} />
+      <div className="bg-sun/40 px-4 py-4 sm:px-5">
+        <p className="font-display text-lg font-bold tracking-tight">Skills</p>
+        <p className="mt-0.5 text-[0.8125rem] tabular-nums text-sun-foreground">
+          {player.areas.length === 0
+            ? "Nothing scored yet"
+            : `${started} of ${player.areas.length} started`}
+        </p>
       </div>
       {player.areas.length === 0 ? null : (
         <dl className="grid gap-x-8 gap-y-3 px-4 pt-4 pb-5 sm:px-5 @lg:grid-cols-2">
           {player.areas.map((entry) => (
-            <AreaRow entry={entry} key={entry.area} />
+            <AreaRow entry={entry} key={entry.area} tone={lightRow} />
           ))}
         </dl>
       )}
@@ -162,10 +214,19 @@ export type PlayerCardsProps = {
 };
 
 export function PlayerCardList({ players, showName = true }: PlayerCardsProps): ReactNode {
+  if (!showName) {
+    return (
+      <ul className="grid gap-3">
+        {players.map((player) => (
+          <SkillBreakdown key={player.participantId} player={player} />
+        ))}
+      </ul>
+    );
+  }
   return (
-    <ul className={cn("mt-3 grid gap-3", players.length > 1 && "lg:grid-cols-2")}>
+    <ul className={cn("mt-3 grid gap-5", players.length > 1 && "md:grid-cols-2")}>
       {players.map((player) => (
-        <PlayerCardItem key={player.participantId} player={player} showName={showName} />
+        <CollectibleTile key={player.participantId} player={player} />
       ))}
     </ul>
   );

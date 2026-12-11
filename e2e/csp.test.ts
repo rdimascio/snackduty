@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import type { Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 
 import {
   DEV_SIGN_IN_PAGE_PATH,
@@ -107,6 +107,42 @@ async function expectOverview(session: RoleSession): Promise<void> {
   await main(session.page).locator('section[aria-label="Player card"]').waitFor();
   await expectHydrated(session.page);
   await expectPosterLoaded(session.page);
+}
+
+const LESSONS_PATH = "/app/lessons";
+const MEDIA_TIMEOUT_MS = 15_000;
+const HAVE_METADATA = 1;
+
+/** Opens the first open lesson and waits for its same-origin video metadata and captions cues. */
+async function expectLessonMedia(page: Page): Promise<Locator> {
+  await main(page).locator('ol[aria-label="Lesson path"] button:not([disabled])').first().click();
+  const lesson = page.getByRole("dialog");
+  const video = lesson.locator("video");
+  await video.waitFor();
+  expect(new URL(String(await video.getAttribute("src")), page.url()).origin).toBe(
+    new URL(page.url()).origin,
+  );
+  await video.evaluate(
+    (element, ready) =>
+      new Promise<void>((resolve, reject) => {
+        const media = element as HTMLVideoElement;
+        if (media.readyState >= ready) return resolve();
+        media.addEventListener("loadedmetadata", () => resolve(), { once: true });
+        media.addEventListener("error", () => reject(new Error("video failed to load")), {
+          once: true,
+        });
+      }),
+    HAVE_METADATA,
+  );
+  await page.waitForFunction(
+    () => {
+      const track = document.querySelector<HTMLTrackElement>("video track");
+      return track !== null && track.readyState === HTMLTrackElement.LOADED;
+    },
+    undefined,
+    { timeout: MEDIA_TIMEOUT_MS },
+  );
+  return lesson;
 }
 
 describe("csp: public pages", () => {
@@ -244,17 +280,25 @@ describe("csp: the Ballplayer cards", () => {
 describe("csp: the lesson card and its poster", () => {
   const scenario = useScenario();
 
-  test("parent: the overview loads the lesson poster from the media origin and an answer hydrates", async () => {
+  test("parent: the overview loads the lesson poster from the media origin, and the lesson player loads same-origin video and captions and hydrates an answer tile", async () => {
     await asRole(scenario(), "parent", async (session) => {
       await expectOverview(session);
-      const lesson = main(session.page).locator('section[aria-label="Lessons"]');
-      await lesson.locator('ol[aria-label="Lesson questions"] button').first().click();
+      await expectPolicy(session, LESSONS_PATH);
+      await expectHydrated(session.page);
+      const lesson = await expectLessonMedia(session.page);
+      await lesson.getByRole("button", { name: "Start quiz" }).click();
+      await lesson.getByRole("group", { name: "Answers" }).getByRole("button").first().click();
       await lesson.locator('button[aria-pressed="true"]').first().waitFor({ timeout: 5_000 });
     });
   });
 
-  test("head-coach: the overview loads the lesson poster and raises no violation", async () => {
-    await asRole(scenario(), "head-coach", expectOverview);
+  test("head-coach: the overview loads the lesson poster, and the lesson player loads same-origin video with no violation", async () => {
+    await asRole(scenario(), "head-coach", async (session) => {
+      await expectOverview(session);
+      await expectPolicy(session, LESSONS_PATH);
+      await expectHydrated(session.page);
+      await expectLessonMedia(session.page);
+    });
   });
 
   test("head-coach and parent: the schedule and duties pages show the seeded events", async () => {
