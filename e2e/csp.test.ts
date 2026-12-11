@@ -23,7 +23,7 @@ import {
   expectNoSkeleton,
   main,
 } from "./support/pages";
-import { SEED_TEAMS_IN_BALLPLAYER_SQL, useScenario } from "./support/scenario";
+import { useScenario } from "./support/scenario";
 import type { Brand } from "./support/scenario";
 import { asRole } from "./support/session";
 import type { Role, RoleSession } from "./support/session";
@@ -188,14 +188,18 @@ describe("csp: public pages", () => {
     });
   });
 
-  test("the Ballplayer home and signed-out /app carry the Ballplayer policy and raise no violation", async () => {
+  test("the Ballplayer notice carries the Ballplayer policy, loads its stylesheet and fonts, and raises no violation", async () => {
     await asRole(
       scenario(),
       "signed-out",
       async (session) => {
         await expectPolicy(session, "/");
-        await expectPolicy(session, "/app");
-        await expectHydrated(session.page);
+        await session.page.evaluate(() => document.fonts.ready.then(() => undefined));
+        expect(
+          await session.page.evaluate(
+            () => [...document.fonts].filter((face) => face.status === "loaded").length,
+          ),
+        ).toBeGreaterThan(0);
       },
       "ballplayer",
     );
@@ -261,24 +265,6 @@ describe("csp: signed-in pages for every role", () => {
       }
     });
   });
-});
-
-describe("csp: the Ballplayer cards", () => {
-  const scenario = useScenario({ extraSql: SEED_TEAMS_IN_BALLPLAYER_SQL });
-
-  for (const role of ["parent", "head-coach", "co-coach"] as const) {
-    test(`${role}: the Ballplayer /app cards carry the Ballplayer policy and raise no violation`, async () => {
-      await asRole(
-        scenario(),
-        role,
-        async (session) => {
-          await expectPolicy(session, "/app");
-          await session.page.getByRole("list", { name: "Player cards" }).waitFor();
-        },
-        "ballplayer",
-      );
-    });
-  }
 });
 
 describe("csp: the lesson card and its poster", () => {

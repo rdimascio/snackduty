@@ -8,6 +8,12 @@ import type { App } from "@lesto/kernel";
 import type { AnyLestoResponse, HandleOptions } from "@lesto/web";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { devSnackdaySignIn, publicSnackdaySignIn } from "../app/ballplayer/notice";
+import {
+  BALLPLAYER_NOTICE_LINK_TEXT,
+  BALLPLAYER_NOTICE_TEXT,
+  BALLPLAYER_NOTICE_TITLE,
+} from "../app/ballplayer/notice-page";
 import {
   BALLPLAYER_CONTENT_SECURITY_POLICY,
   SNACKDAY_CONTENT_SECURITY_POLICY,
@@ -54,9 +60,37 @@ const SNACKDAY_PAGES: readonly [string, number][] = [
   ["/invite/x", 404],
 ];
 
-const SNACKDAY_PAGE_PATHS = SNACKDAY_PAGES.map(([path]) => path);
+const PRODUCTION_SIGN_IN = "https://staging.snackduty.test/sign-in";
 
-const BALLPLAYER_NOT_FOUND_PATHS = SNACKDAY_PAGE_PATHS.filter((path) => path !== "/app");
+const RETIRED_READS = [
+  "/app",
+  "/app/roster",
+  "/app/lessons",
+  "/sign-in",
+  "/features",
+  "/invite/x",
+  "/dev/sign-in",
+  "/api/teams",
+  "/api/session",
+  "/api/teams/team/participants/participant/skill-card",
+  "/__lesto/client-errors",
+  "/__lesto/data/x",
+  "/__ballplayer/app",
+  "/missing",
+];
+
+const RETIRED_WRITES = [
+  "/",
+  "/app",
+  "/api/session/logout",
+  "/api/teams",
+  "/api/teams/team/lessons/current/answers",
+  "/__lesto/browser-spans",
+];
+
+const DEV_RETIRED_WRITES = [...RETIRED_WRITES, "/api/dev/sign-in"];
+
+const sameOrigin = { "sec-fetch-site": "same-origin" };
 
 const SNACKDAY_HOSTS = [
   "staging.snackduty.test",
@@ -117,35 +151,41 @@ async function get(app: App, path: string, host: string | undefined): Promise<An
   return await app.handle("GET", path, withHost(host));
 }
 
-async function expectBallplayerHome(response: AnyLestoResponse): Promise<string> {
+function linksOf(html: string): string[] {
+  return [...html.matchAll(/<a\b[^>]*\bhref="([^"]*)"[^>]*>([^<]*)<\/a>/gu)].map(
+    ([, href, text]) => `${text ?? ""} -> ${href ?? ""}`,
+  );
+}
+
+async function expectBallplayerNotice(response: AnyLestoResponse, signIn: string): Promise<string> {
   const html = await textOf(response);
   expect(response.status).toBe(200);
   expectStrictPolicy(policyOf(response));
-  expect(html).toContain("<title>Ballplayer</title>");
-  expect(html).toContain('content="Train like a ballplayer."');
+  expect(html).toContain(`<title>${BALLPLAYER_NOTICE_TITLE}</title>`);
+  expect(html).toContain(`>${BALLPLAYER_NOTICE_TITLE}</h1>`);
+  expect(html).toContain(BALLPLAYER_NOTICE_TEXT.replace("team's", "team&#x27;s"));
   expect(html).toContain('data-brand="ballplayer"');
-  expect(html).toContain("Sample card");
-  expect(html).toContain("tier-gold");
   expect(html).toContain('href="/styles.css"');
-  expect(html).not.toContain("snack day");
+  expect(linksOf(html)).toEqual([`${BALLPLAYER_NOTICE_LINK_TEXT} -> ${signIn}`]);
+  expect(html).not.toMatch(/<(script|form|button|input|iframe)\b/iu);
+  expect(html).not.toMatch(/http-equiv="?refresh/iu);
+  expect(html).not.toContain("player-card");
   expect(html).not.toContain("/client.js");
+  expect(hasInlineStyle(html)).toBe(false);
+  expect(hasInlineScript(html)).toBe(false);
+  expect(findThirdPartyRisks(html, "markup")).toEqual([signIn]);
   return html;
 }
 
-async function expectBallplayerNotFound(response: AnyLestoResponse): Promise<void> {
-  expect(response.status).toBe(404);
+async function expectRetired(app: App, method: string, path: string, host: string) {
+  const response = await app.handle(method, path, { headers: { ...sameOrigin, host } });
+  expect({ method, path, status: response.status, body: await textOf(response) }).toEqual({
+    method,
+    path,
+    status: 404,
+    body: "Not Found",
+  });
   expectStrictPolicy(policyOf(response));
-  expect(await textOf(response)).toBe("Not Found");
-}
-
-async function expectBallplayerApp(response: AnyLestoResponse, signIn: string): Promise<void> {
-  const html = await textOf(response);
-  expect(response.status).toBe(200);
-  expectStrictPolicy(policyOf(response));
-  expect(html).toContain("<title>Player cards — Ballplayer</title>");
-  expect(html).toContain('data-brand="ballplayer"');
-  expect(html).toContain(signIn);
-  expect(html).not.toContain("Home — Snackday");
 }
 
 async function expectSnackdayPage(response: AnyLestoResponse, status: number): Promise<void> {
@@ -162,7 +202,7 @@ async function expectSnackdayHome(response: AnyLestoResponse): Promise<void> {
   expect(html).toContain("Snackday — youth sports, minus the chaos");
   expect(html).toContain("Don&#x27;t forget");
   expect(html).not.toContain('data-brand="ballplayer"');
-  expect(html).not.toContain("Sample card");
+  expect(html).not.toContain(BALLPLAYER_NOTICE_TITLE);
 }
 
 describe("the Ballplayer policy", () => {
@@ -184,6 +224,27 @@ describe("the Ballplayer policy", () => {
     for (const policy of loosened) {
       expect(() => expectStrictPolicy(policy)).toThrow();
     }
+  });
+});
+
+describe("the Snackday sign-in link on the Ballplayer notice", () => {
+  it("links a deployed surface to its configured Snackday origin whatever the request host", () => {
+    const link = publicSnackdaySignIn(new URL("https://snackday.app"));
+
+    for (const host of ["ballplayer.co", "www.ballplayer.co:8443", "evil.test", undefined]) {
+      expect(link(host)).toBe("https://snackday.app/sign-in");
+    }
+  });
+
+  it("links dev to the Snackday dev host on the request's port and never the request's name", () => {
+    expect(devSnackdaySignIn("ballplayer.localhost:4123")).toBe("http://localhost:4123/sign-in");
+    expect(devSnackdaySignIn("BALLPLAYER.localhost:3000 ")).toBe("http://localhost:3000/sign-in");
+    expect(devSnackdaySignIn("ballplayer.localhost")).toBe("http://localhost/sign-in");
+    expect(devSnackdaySignIn(undefined)).toBe("http://localhost/sign-in");
+    expect(devSnackdaySignIn("evil.test:8080")).toBe("http://localhost:8080/sign-in");
+    expect(devSnackdaySignIn("user@evil.test:8080")).toBe("http://localhost:8080/sign-in");
+    expect(devSnackdaySignIn("ballplayer.localhost:99999")).toBe("http://localhost/sign-in");
+    expect(devSnackdaySignIn("ballplayer.localhost:80/evil")).toBe("http://localhost/sign-in");
   });
 });
 
@@ -214,9 +275,15 @@ describe("brands in production (runtime/web-surface.ts)", () => {
     await rm(scratch, { recursive: true, force: true });
   });
 
-  it.each(BALLPLAYER_HOSTS)("renders the Ballplayer landing page on %s", async (host) => {
-    await expectBallplayerHome(await get(app(), "/", host));
-  });
+  it.each(BALLPLAYER_HOSTS)(
+    "renders the notice with a link to the configured Snackday sign-in on %s",
+    async (host) => {
+      const response = await get(app(), "/", host);
+      await expectBallplayerNotice(response, PRODUCTION_SIGN_IN);
+      expect(headerNamed(response, "location")).toBeUndefined();
+      expect(headerNamed(response, "refresh")).toBeUndefined();
+    },
+  );
 
   it.each(SNACKDAY_HOSTS)(
     "renders the Snackday page with the Snackday policy on %j",
@@ -224,30 +291,6 @@ describe("brands in production (runtime/web-surface.ts)", () => {
       await expectSnackdayHome(await get(app(), "/", host));
     },
   );
-
-  it("renders Ballplayer HTML with no inline style or script and no other origin", async () => {
-    const html = await textOf(await get(app(), "/", "ballplayer.co"));
-
-    expect(hasInlineStyle(html)).toBe(false);
-    expect(hasInlineScript(html)).toBe(false);
-    expect(findThirdPartyRisks(html, "markup")).toEqual([]);
-  });
-
-  it("lists each area stat as a full area name term followed by its rating", async () => {
-    const html = await textOf(await get(app(), "/", "ballplayer.co"));
-    const stats = html.slice(html.indexOf("<dl"), html.indexOf("</dl>"));
-    const pairs = [...stats.matchAll(/<dt[^>]*>(.*?)<\/dt><dd[^>]*>(\d+)<\/dd>/gu)].map(
-      ([, term, rating]) => [term?.match(/sr-only">([^<]+)</u)?.[1], Number(rating)],
-    );
-
-    expect(pairs).toEqual([
-      ["Hitting", 86],
-      ["Fielding", 88],
-      ["Throwing", 81],
-      ["Speed", 79],
-      ["Baseball IQ", 85],
-    ]);
-  });
 
   it("answers HEAD / on the Ballplayer host with the policy", async () => {
     const response = await app().handle("HEAD", "/", withHost("ballplayer.co"));
@@ -273,26 +316,19 @@ describe("brands in production (runtime/web-surface.ts)", () => {
     }
   });
 
-  it("puts the policy on other Ballplayer-host responses", async () => {
-    const missing = await get(app(), "/missing", "ballplayer.co");
-    const api = await get(app(), "/api/teams", "ballplayer.co");
-
-    expect(missing.status).toBe(404);
-    expectStrictPolicy(policyOf(missing));
-    expect(api.status).toBe(401);
-    expectStrictPolicy(policyOf(api));
-  });
-
-  it.each(BALLPLAYER_NOT_FOUND_PATHS)(
-    "answers %s on the Ballplayer host with a 404 and the policy",
+  it.each(RETIRED_READS)(
+    "answers GET %s on the Ballplayer host with the plain 404",
     async (path) => {
-      await expectBallplayerNotFound(await get(app(), path, "ballplayer.co"));
+      await expectRetired(app(), "GET", path, "ballplayer.co");
     },
   );
 
-  it("renders the Ballplayer player cards page at /app on the Ballplayer host", async () => {
-    await expectBallplayerApp(await get(app(), "/app", "ballplayer.co"), "Sign-in coming soon");
-  });
+  it.each(RETIRED_WRITES)(
+    "answers POST %s on the Ballplayer host with the plain 404",
+    async (path) => {
+      await expectRetired(app(), "POST", path, "www.ballplayer.co");
+    },
+  );
 
   it.each(SNACKDAY_PAGES)(
     "renders %s on a Snackday host with the Snackday policy",
@@ -394,8 +430,18 @@ describe("brands in dev (lesto.app.ts)", () => {
     app = await createApp(config);
   });
 
-  it.each(BALLPLAYER_HOSTS)("renders the Ballplayer landing page on %s", async (host) => {
-    await expectBallplayerHome(await get(devApp(), "/", host));
+  it("renders the notice with a link to Snackday sign-in on the same dev port", async () => {
+    await expectBallplayerNotice(
+      await get(devApp(), "/", "ballplayer.localhost:3000"),
+      "http://localhost:3000/sign-in",
+    );
+  });
+
+  it("serves Snackday sign-in where the dev notice links", async () => {
+    const response = await get(devApp(), "/sign-in", "localhost:3000");
+
+    expect(response.status).toBe(200);
+    expect(policyOf(response)).toBe(SNACKDAY_POLICY);
   });
 
   it.each(SNACKDAY_HOSTS)(
@@ -413,18 +459,28 @@ describe("brands in dev (lesto.app.ts)", () => {
     expectStrictPolicy(policyOf(response));
   });
 
-  it.each(BALLPLAYER_NOT_FOUND_PATHS)(
-    "answers %s on the Ballplayer host with a 404 and the policy",
+  it.each(RETIRED_READS)(
+    "answers GET %s on the Ballplayer host with the plain 404",
     async (path) => {
-      await expectBallplayerNotFound(await get(devApp(), path, "ballplayer.localhost:3000"));
+      await expectRetired(devApp(), "GET", path, "ballplayer.localhost:3000");
     },
   );
 
-  it("renders the Ballplayer player cards page at /app on the Ballplayer host", async () => {
-    await expectBallplayerApp(
-      await get(devApp(), "/app", "ballplayer.localhost:3000"),
-      "Development sign-in",
-    );
+  it.each(DEV_RETIRED_WRITES)(
+    "answers POST %s on the Ballplayer host with the plain 404",
+    async (path) => {
+      await expectRetired(devApp(), "POST", path, "ballplayer.localhost:3000");
+    },
+  );
+
+  it("signs in no one through the dev sign-in API on the Ballplayer host", async () => {
+    const response = await devApp().handle("POST", "/api/dev/sign-in", {
+      headers: { ...sameOrigin, host: "ballplayer.localhost:3000" },
+      body: { persona: "parent" },
+    });
+
+    expect(response.status).toBe(404);
+    expect(headerNamed(response, "set-cookie")).toBeUndefined();
   });
 
   it.each(SNACKDAY_PAGES)(
@@ -434,12 +490,9 @@ describe("brands in dev (lesto.app.ts)", () => {
     },
   );
 
-  it("puts each brand policy on an API response", async () => {
-    const ballplayer = await get(devApp(), "/api/teams", "ballplayer.localhost:3000");
+  it("keeps the Snackday API on a Snackday host", async () => {
     const snackday = await get(devApp(), "/api/teams", "localhost:3000");
 
-    expect(ballplayer.status).toBe(401);
-    expectStrictPolicy(policyOf(ballplayer));
     expect(snackday.status).toBe(401);
     expect(policyOf(snackday)).toBe(SNACKDAY_POLICY);
   });

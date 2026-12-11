@@ -7,6 +7,8 @@ import { contentTypeOf, nodeStaticReader, staticCacheControl } from "@lesto/runt
 import { loadFileRoutes } from "@lesto/web";
 import type { Lesto, PageDef } from "@lesto/web";
 
+import { SNACKDAY_PRIMARY_ORIGIN } from "../app/ballplayer/notice";
+import type { BallplayerNoticeModule } from "../app/ballplayer/notice";
 import type { CoachArticlePagesModule } from "../app/coach/articles";
 import type { CoachBookingPagesModule, CoachBookingServices } from "../app/coach/booking-pages";
 
@@ -16,19 +18,19 @@ import { registerSurfacePages } from "./surface-pages";
 
 const webRoot = fileURLToPath(new URL("../", import.meta.url));
 
-interface BallplayerHomeModule {
-  readonly ballplayerHome: PageDef<"/">;
-}
-
 interface CoachHomeModule {
   readonly coachHome: PageDef<"/">;
 }
 
-/** Use the same file-route discovery and layout composition as the Lesto CLI. */
+/**
+ * Use the same file-route discovery and layout composition as the Lesto CLI.
+ * Without a `publicBaseUrl` the Ballplayer notice links to Snackday's primary host.
+ */
 export async function registerRuntimePages(
   app: Lesto,
   coachBooking?: CoachBookingServices,
   tenants?: TenantResolver,
+  publicBaseUrl: URL = SNACKDAY_PRIMARY_ORIGIN,
 ): Promise<void> {
   const directory = join(webRoot, "app/routes");
   const files = await scanRoutes(
@@ -43,8 +45,8 @@ export async function registerRuntimePages(
     files,
     (kind, segments) => import(join(directory, ...segments, kind)),
   );
-  const ballplayerHomePage: BallplayerHomeModule = await import(
-    join(webRoot, "app/ballplayer/home-page.tsx")
+  const ballplayerNotice: BallplayerNoticeModule = await import(
+    join(webRoot, "app/ballplayer/notice-page.tsx")
   );
   const coachHomePage: CoachHomeModule = await import(join(webRoot, "app/coach/home-page.tsx"));
   const coachBookPage: CoachBookingPagesModule = await import(
@@ -58,11 +60,12 @@ export async function registerRuntimePages(
     {
       routeFiles: files,
       routeModules: modules,
-      ballplayerHome: ballplayerHomePage.ballplayerHome,
+      ballplayerNoticePage: ballplayerNotice.ballplayerNoticePage,
       coachHome: coachHomePage.coachHome,
       coachBookingPages: coachBookPage.coachBookingPages,
       coachArticlePages: coachArticlePage.coachArticlePages,
     },
+    publicBaseUrl,
     coachBooking,
     tenants,
   );

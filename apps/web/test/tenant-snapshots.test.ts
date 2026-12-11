@@ -5,7 +5,8 @@ import { openSqlite } from "@lesto/runtime";
 import type { LestoResponse } from "@lesto/web";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { ballplayerHome } from "../app/ballplayer/home-page";
+import { devSnackdaySignIn } from "../app/ballplayer/notice";
+import { ballplayerNoticePage } from "../app/ballplayer/notice-page";
 import { coachArticlePages } from "../app/coach/article-pages";
 import { loadCoachArticles } from "../app/coach/articles";
 import { coachHome } from "../app/coach/home-page";
@@ -43,13 +44,18 @@ const POLICY_BY_LABEL: Readonly<Record<PolicyLabel, string>> = {
 
 const SNACKDAY_HOME = "title=Snackday — youth sports, minus the chaos brand=none";
 const SNACKDAY_APP = "title=Home — Snackday brand=none";
+const BALLPLAYER_NOTICE = "title=Ballplayer is part of Snackday now brand=ballplayer";
 const UNAUTHENTICATED = '{"error":"authentication required"}';
 const HTML = "text/html; charset=utf-8";
 const PLAIN = "text/plain";
 const PLAIN_UTF8 = "text/plain; charset=utf-8";
 const JSON_TYPE = "application/json";
 
-/** Captured from the runtime at base commit 29412b7, before the resolver existed. */
+/**
+ * Captured from the runtime at base commit 29412b7, before the resolver existed.
+ * The `ballplayer.co` rows changed when the Ballplayer host was retired for one
+ * notice page: `/` is the notice, and `/app` and `/api/*` are the plain 404.
+ */
 const MAIN_SNAPSHOTS: readonly Snapshot[] = [
   ["snackday.app", "/", 200, "snackday", HTML, "none", SNACKDAY_HOME],
   ["snackday.app", "/app", 200, "snackday", HTML, "none", SNACKDAY_APP],
@@ -79,19 +85,11 @@ const MAIN_SNAPSHOTS: readonly Snapshot[] = [
   ],
   ["dimasciobaseball.com", "/api/teams", 401, "strict", JSON_TYPE, "none", UNAUTHENTICATED],
   ["dimasciobaseball.com", "/missing", 404, "strict", PLAIN_UTF8, "no-store", "Not Found"],
-  ["ballplayer.co", "/", 200, "strict", HTML, "none", "title=Ballplayer brand=ballplayer"],
-  [
-    "ballplayer.co",
-    "/app",
-    200,
-    "strict",
-    HTML,
-    "private, no-store",
-    "title=Player cards — Ballplayer brand=ballplayer",
-  ],
+  ["ballplayer.co", "/", 200, "strict", HTML, "none", BALLPLAYER_NOTICE],
+  ["ballplayer.co", "/app", 404, "strict", PLAIN_UTF8, "no-store", "Not Found"],
   ["ballplayer.co", "/book", 404, "strict", PLAIN_UTF8, "no-store", "Not Found"],
   ["ballplayer.co", "/articles", 404, "strict", PLAIN_UTF8, "no-store", "Not Found"],
-  ["ballplayer.co", "/api/teams", 401, "strict", JSON_TYPE, "none", UNAUTHENTICATED],
+  ["ballplayer.co", "/api/teams", 404, "strict", PLAIN_UTF8, "no-store", "Not Found"],
   ["ballplayer.co", "/missing", 404, "strict", PLAIN_UTF8, "no-store", "Not Found"],
   ["staging.snackduty.test", "/", 200, "snackday", HTML, "none", SNACKDAY_HOME],
   ["staging.snackduty.test", "/app", 200, "snackday", HTML, "none", SNACKDAY_APP],
@@ -186,7 +184,7 @@ async function snapshot(response: LestoResponse): Promise<unknown> {
 describe("resolver equivalence on the seeded rows", () => {
   const articles = loadCoachArticles("published-only");
   const pages: BrandPages = {
-    ballplayerHome,
+    ballplayerNotice: ballplayerNoticePage(devSnackdaySignIn),
     coachHome,
     coachArticles: { library: articles, pages: coachArticlePages(articles) },
   };

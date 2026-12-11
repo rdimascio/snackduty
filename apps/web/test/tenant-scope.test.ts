@@ -4,19 +4,25 @@ import { openSqlite } from "@lesto/runtime";
 import type { AnyLestoResponse } from "@lesto/web";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
-import { ballplayerHome } from "../app/ballplayer/home-page";
+import { devSnackdaySignIn } from "../app/ballplayer/notice";
+import { ballplayerNoticePage } from "../app/ballplayer/notice-page";
 import { coachHome } from "../app/coach/home-page";
 import { staticLessonCatalog } from "../app/lessons/catalog";
 import { createApplication } from "../app/lib/server/composition";
 import { DEV_PERSONAS, identityServices } from "../app/lib/server/identity";
-import { BALLPLAYER_ORGANIZATION_ID } from "../app/lib/server/organizations";
+import {
+  BALLPLAYER_ORGANIZATION_ID,
+  COACH_ORGANIZATION_ID,
+  SNACKDAY_ORGANIZATION_ID,
+} from "../app/lib/server/organizations";
 import { aesGcmInvitationPayloadCipher } from "../app/lib/server/invitation-sends";
 import { devInviteDeliverer } from "../app/lib/server/invite-delivery";
 import { routeBrands, secureBrands } from "../app/server/brand-routing";
 import { registerRuntimePages } from "../runtime/web-surface";
 
 const SNACKDAY_HOST = "localhost:3000";
-const OTHER_TENANT_HOSTS = ["coach.localhost:3000", "ballplayer.localhost:3000"] as const;
+const OTHER_TENANT_HOSTS = ["coach.localhost:3000"] as const;
+const RETIRED_BALLPLAYER_HOST = "ballplayer.localhost:3000";
 const sameOrigin = { "sec-fetch-site": "same-origin" };
 
 const { db: sql } = await openSqlite(":memory:");
@@ -32,7 +38,10 @@ const { config } = createApplication({
   invitationCipher: aesGcmInvitationPayloadCipher(new Uint8Array(32).fill(7)),
   lessons: { enabled: true, catalog: staticLessonCatalog([]) },
 });
-const branded = routeBrands(config.app, { ballplayerHome, coachHome });
+const branded = routeBrands(config.app, {
+  ballplayerNotice: ballplayerNoticePage(devSnackdaySignIn),
+  coachHome,
+});
 await registerRuntimePages(branded);
 const app: App = await createApp({ ...config, app: secureBrands(branded) });
 
@@ -582,6 +591,20 @@ describe("a Snackday team requested through another tenant's host", () => {
     });
   }
 
+  it("answers every route on the retired Ballplayer host with the plain 404, and writes nothing", async () => {
+    const fixture = await snackdayTeam();
+    const before = await snapshot();
+    for (const [key, routeCase] of ROUTE_CASES) {
+      const response = await send(fixture, key, routeCase, RETIRED_BALLPLAYER_HOST);
+      expect({ key, status: response.status, body: await bodyOf(response) }).toEqual({
+        key,
+        status: 404,
+        body: "Not Found",
+      });
+    }
+    expect(await snapshot()).toEqual(before);
+  });
+
   it("answers a calendar feed as missing on a host of another organization", async () => {
     const fixture = await snackdayTeam();
     expect((await call("GET", fixture.feedPath, "", SNACKDAY_HOST)).status).toBe(200);
@@ -594,5 +617,49 @@ describe("a Snackday team requested through another tenant's host", () => {
       status: 404,
       body: FEED_NOT_FOUND,
     });
+  });
+});
+
+describe("a team created on another organization's host", () => {
+  const COACH_HOST = OTHER_TENANT_HOSTS[0];
+
+  async function organizationOf(teamId: string) {
+    return sql.prepare("SELECT organization_id FROM teams WHERE id = ?").get([teamId]);
+  }
+
+  async function teamOn(cookie: string, host: string): Promise<string> {
+    const { team } = await created<{ team: { id: string } }>(
+      call("POST", "/api/teams", cookie, host, { name: "Coach Pitch Comets" }),
+    );
+    return team.id;
+  }
+
+  it("belongs to the organization of the host it was created on", async () => {
+    const cookie = await signIn();
+    const coach = await teamOn(cookie, COACH_HOST);
+    const snackday = await teamOn(cookie, SNACKDAY_HOST);
+
+    expect(await organizationOf(coach)).toEqual({ organization_id: COACH_ORGANIZATION_ID });
+    expect(await organizationOf(snackday)).toEqual({ organization_id: SNACKDAY_ORGANIZATION_ID });
+  });
+
+  it("answers as missing on a host of another organization, both ways", async () => {
+    const cookie = await signIn();
+    const coach = await teamOn(cookie, COACH_HOST);
+    const snackday = await teamOn(cookie, SNACKDAY_HOST);
+
+    expect((await call("GET", `/api/teams/${coach}`, cookie, COACH_HOST)).status).toBe(200);
+    expect((await call("GET", `/api/teams/${snackday}`, cookie, SNACKDAY_HOST)).status).toBe(200);
+    for (const [teamId, host] of [
+      [coach, SNACKDAY_HOST],
+      [snackday, COACH_HOST],
+    ] as const) {
+      const response = await call("GET", `/api/teams/${teamId}`, cookie, host);
+      expect({ host, status: response.status, body: await json(response) }).toEqual({
+        host,
+        status: 404,
+        body: { error: "team not found" },
+      });
+    }
   });
 });

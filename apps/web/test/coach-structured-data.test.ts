@@ -6,7 +6,8 @@ import type { App } from "@lesto/kernel";
 import type { AnyLestoResponse, LestoResponse } from "@lesto/web";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { ballplayerHome } from "../app/ballplayer/home-page";
+import { devSnackdaySignIn } from "../app/ballplayer/notice";
+import { ballplayerNoticePage } from "../app/ballplayer/notice-page";
 import { coachArticlePages } from "../app/coach/article-pages";
 import { loadCoachArticles } from "../app/coach/articles";
 import type { CoachArticleFile } from "../app/coach/articles";
@@ -75,7 +76,7 @@ const library = loadCoachArticles("published-only", [
 
 const fixture = withBrandSecurity(
   withBrandRoutes(() => Promise.resolve(fallthrough), {
-    ballplayerHome,
+    ballplayerNotice: ballplayerNoticePage(devSnackdaySignIn),
     coachHome,
     coachArticles: { library, pages: coachArticlePages(library) },
   }),

@@ -14,6 +14,8 @@ export const SNACKDAY_ORGANIZATION_ID = "org_snackday";
 export const COACH_ORGANIZATION_ID = "org_coach";
 export const BALLPLAYER_ORGANIZATION_ID = "org_ballplayer";
 
+export const SNACKDAY_PRIMARY_HOST = "snackday.app";
+
 export const ACTIVE = "active";
 
 export const PRIMARY_HOSTNAME = 1;
@@ -101,7 +103,7 @@ const SEEDED_ORGANIZATIONS: readonly SeededOrganization[] = [
     theme: "snackday",
     modules: ["teams", "cards", "lessons"],
     hostnames: [
-      host("snackday.app", true),
+      host(SNACKDAY_PRIMARY_HOST, true),
       host("www.snackday.app"),
       host("localhost"),
       host("127.0.0.1"),
