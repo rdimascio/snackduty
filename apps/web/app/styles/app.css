@@ -435,3 +435,17 @@
     opacity: 0;
   }
 }
+
+/* Lessons: the Duolingo-style kid surface. */
+@layer components {
+  .lesson-surface {
+    font-family: var(--font-display);
+  }
+}
+
+/* Snackday player card: the Ballplayer collectible card inside the app. */
+@layer components {
+  .card-surface {
+    font-family: var(--font-sans);
+  }
+}
