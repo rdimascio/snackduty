@@ -89,7 +89,11 @@ async function expectLayoutWrapper(page: Page): Promise<void> {
 }
 
 async function expectPosterLoaded(page: Page): Promise<void> {
-  await page.locator(POSTER_SELECTOR).first().scrollIntoViewIfNeeded();
+  const poster = page.locator(POSTER_SELECTOR).first();
+  await poster.scrollIntoViewIfNeeded();
+  expect(new URL(String(await poster.getAttribute("src")), page.url()).origin).toBe(
+    new URL(page.url()).origin,
+  );
   await page.waitForFunction(
     (selector) => {
       const image = document.querySelector<HTMLImageElement>(selector);
@@ -280,7 +284,7 @@ describe("csp: the Ballplayer cards", () => {
 describe("csp: the lesson card and its poster", () => {
   const scenario = useScenario();
 
-  test("parent: the overview loads the lesson poster from the media origin, and the lesson player loads same-origin video and captions and hydrates an answer tile", async () => {
+  test("parent: the overview loads the same-origin lesson poster, and the lesson player loads same-origin video and captions and hydrates an answer tile", async () => {
     await asRole(scenario(), "parent", async (session) => {
       await expectOverview(session);
       await expectPolicy(session, LESSONS_PATH);
@@ -292,7 +296,7 @@ describe("csp: the lesson card and its poster", () => {
     });
   });
 
-  test("head-coach: the overview loads the lesson poster, and the lesson player loads same-origin video with no violation", async () => {
+  test("head-coach: the overview loads the same-origin lesson poster, and the lesson player loads same-origin video with no violation", async () => {
     await asRole(scenario(), "head-coach", async (session) => {
       await expectOverview(session);
       await expectPolicy(session, LESSONS_PATH);

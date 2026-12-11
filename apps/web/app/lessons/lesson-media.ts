@@ -6,19 +6,18 @@ import { authenticatedAdult } from "../lib/server/identity";
 import { requestTeamScope } from "../lib/server/teams";
 import type { TeamScope } from "../lib/server/teams";
 import { REEL_MEDIA_ORIGIN } from "../server/content-security-policy";
+import type { EpisodeKey } from "./lesson-media-paths";
 import type { EpisodeMedia } from "./reel-contract";
 import { teamPathLesson } from "./lessons";
 import type { LessonServices } from "./lessons";
 
 export type MediaFetch = (url: string, init: RequestInit) => Promise<Response>;
 
-type EpisodeKey = Pick<Lesson, "seriesId" | "slug">;
-
-export const LESSON_MEDIA_PREFIX = "/media/lessons";
-
 const VIDEO_ROUTE = "/media/lessons/:teamId/:seriesId/:slug/video";
 
 const CAPTIONS_ROUTE = "/media/lessons/:teamId/:seriesId/:slug/captions/:lang";
+
+const POSTER_ROUTE = "/media/lessons/:teamId/:seriesId/:slug/poster";
 
 /** Upstream origins the media routes stream from; a manifest URL anywhere else is refused. */
 export const LESSON_MEDIA_ORIGINS: ReadonlySet<string> = new Set([REEL_MEDIA_ORIGIN]);
@@ -31,7 +30,10 @@ const SINGLE_BYTE_RANGE = /^bytes=(?:\d+-\d*|-\d+)$/u;
 
 const WEBVTT_SIGNATURE = /^﻿?WEBVTT(?:[ \t\r\n]|$)/u;
 
-const VIDEO_TYPE_PREFIX = "video/";
+const STREAMED_TYPE_PREFIX: Readonly<Record<StreamedKind, string>> = {
+  video: "video/",
+  poster: "image/",
+};
 
 const CAPTIONS_TYPE = "text/vtt; charset=utf-8";
 
@@ -42,22 +44,6 @@ const STREAMED_STATUSES: ReadonlySet<number> = new Set([200, 206]);
 const RANGE_NOT_SATISFIABLE = 416;
 
 const PASSED_THROUGH_HEADERS = ["content-length", "accept-ranges", "content-range"] as const;
-
-function segment(value: string): string {
-  return encodeURIComponent(value);
-}
-
-function episodeBase(teamId: string, episode: EpisodeKey): string {
-  return `${LESSON_MEDIA_PREFIX}/${segment(teamId)}/${segment(episode.seriesId)}/${segment(episode.slug)}`;
-}
-
-export function lessonVideoPath(teamId: string, episode: EpisodeKey): string {
-  return `${episodeBase(teamId, episode)}/video`;
-}
-
-export function lessonCaptionsPath(teamId: string, episode: EpisodeKey, lang: string): string {
-  return `${episodeBase(teamId, episode)}/captions/${segment(lang)}`;
-}
 
 export function isAllowedMediaUrl(url: string): boolean {
   try {
@@ -97,7 +83,9 @@ function logUpstreamFailure(kind: MediaKind, status: number | undefined): void {
   );
 }
 
-type MediaKind = "video" | "captions";
+type StreamedKind = "video" | "poster";
+
+type MediaKind = StreamedKind | "captions";
 
 interface MediaRequest {
   readonly scope: TeamScope;
@@ -142,43 +130,48 @@ function mediaHeaders(upstream: Response, contentType: string): Record<string, s
   return headers;
 }
 
+const UPSTREAM_ACCEPT: Readonly<Record<MediaKind, string>> = {
+  video: "video/*",
+  poster: "image/*",
+  captions: "text/vtt",
+};
+
 function upstreamRequestHeaders(kind: MediaKind, range: string | undefined) {
-  const accept = kind === "video" ? "video/*" : "text/vtt";
+  const accept = UPSTREAM_ACCEPT[kind];
   const forwardedRange = range !== undefined && SINGLE_BYTE_RANGE.test(range) ? range : undefined;
   return forwardedRange === undefined ? { accept } : { accept, range: forwardedRange };
 }
 
-async function streamVideo(
+async function streamMedia(
+  kind: StreamedKind,
   fetchMedia: MediaFetch,
   url: string,
   range: string | undefined,
 ): Promise<AnyLestoResponse> {
-  return upstreamWithin(
-    fetchMedia,
-    url,
-    upstreamRequestHeaders("video", range),
-    async (upstream) => {
-      if (upstream.status === RANGE_NOT_SATISFIABLE) {
-        await upstream.body?.cancel();
-        return {
-          status: RANGE_NOT_SATISFIABLE,
-          headers: mediaHeaders(upstream, "text/plain; charset=utf-8"),
-          body: "",
-        };
-      }
-      const contentType = upstream.headers.get("content-type") ?? "";
-      if (!STREAMED_STATUSES.has(upstream.status) || !contentType.startsWith(VIDEO_TYPE_PREFIX)) {
-        await upstream.body?.cancel();
-        logUpstreamFailure("video", upstream.status);
-        return badGateway;
-      }
+  return upstreamWithin(fetchMedia, url, upstreamRequestHeaders(kind, range), async (upstream) => {
+    if (upstream.status === RANGE_NOT_SATISFIABLE) {
+      await upstream.body?.cancel();
       return {
-        status: upstream.status,
-        headers: { "accept-ranges": "bytes", ...mediaHeaders(upstream, contentType) },
-        body: upstream.body ?? "",
+        status: RANGE_NOT_SATISFIABLE,
+        headers: mediaHeaders(upstream, "text/plain; charset=utf-8"),
+        body: "",
       };
-    },
-  );
+    }
+    const contentType = upstream.headers.get("content-type") ?? "";
+    if (
+      !STREAMED_STATUSES.has(upstream.status) ||
+      !contentType.startsWith(STREAMED_TYPE_PREFIX[kind])
+    ) {
+      await upstream.body?.cancel();
+      logUpstreamFailure(kind, upstream.status);
+      return badGateway;
+    }
+    return {
+      status: upstream.status,
+      headers: { "accept-ranges": "bytes", ...mediaHeaders(upstream, contentType) },
+      body: upstream.body ?? "",
+    };
+  });
 }
 
 async function readCaptions(fetchMedia: MediaFetch, url: string): Promise<AnyLestoResponse> {
@@ -214,19 +207,19 @@ async function mediaResponse(
   sessions: Sessions,
   fetchMedia: MediaFetch,
   request: MediaRequest,
-  pick: (media: EpisodeMedia) => string | undefined,
+  pick: (lesson: Lesson, media: EpisodeMedia | undefined) => string | undefined,
   kind: MediaKind,
 ): Promise<AnyLestoResponse> {
   const identity = await authenticatedAdult(services.db, sessions, request.cookie);
   if (identity === undefined) return unauthenticated;
   const lesson = await teamPathLesson(services, identity.person.id, request.scope, request.episode);
-  const media = lesson === undefined ? undefined : services.catalog.episodeMedia(lesson);
-  const url = media === undefined ? undefined : pick(media);
+  const url =
+    lesson === undefined ? undefined : pick(lesson, services.catalog.episodeMedia(lesson));
   if (url === undefined || !isAllowedMediaUrl(url)) return notFound;
   try {
-    return kind === "video"
-      ? await streamVideo(fetchMedia, url, request.range)
-      : await readCaptions(fetchMedia, url);
+    return kind === "captions"
+      ? await readCaptions(fetchMedia, url)
+      : await streamMedia(kind, fetchMedia, url, request.range);
   } catch {
     logUpstreamFailure(kind, undefined);
     return badGateway;
@@ -235,7 +228,7 @@ async function mediaResponse(
 
 async function mediaRequest(
   services: LessonServices,
-  c: Context<typeof VIDEO_ROUTE> | Context<typeof CAPTIONS_ROUTE>,
+  c: Context<typeof VIDEO_ROUTE> | Context<typeof POSTER_ROUTE> | Context<typeof CAPTIONS_ROUTE>,
 ): Promise<MediaRequest> {
   return {
     scope: await requestTeamScope(services.db, c, c.param("teamId")),
@@ -245,7 +238,7 @@ async function mediaRequest(
   };
 }
 
-/** Same-origin video and captions for the team's lesson path, streamed from the validated manifest only. */
+/** Same-origin video, poster and captions for the team's lesson path, streamed from the validated manifest only. */
 export function registerLessonMediaRoutes(
   app: Lesto,
   sessions: Sessions,
@@ -259,8 +252,18 @@ export function registerLessonMediaRoutes(
         sessions,
         fetchMedia,
         await mediaRequest(services, c),
-        (media) => media.video,
+        (_lesson, media) => media?.video,
         "video",
+      ),
+    )
+    .get(POSTER_ROUTE, async (c) =>
+      mediaResponse(
+        services,
+        sessions,
+        fetchMedia,
+        await mediaRequest(services, c),
+        (lesson) => lesson.posterUrl,
+        "poster",
       ),
     )
     .get(CAPTIONS_ROUTE, async (c) => {
@@ -270,7 +273,7 @@ export function registerLessonMediaRoutes(
         sessions,
         fetchMedia,
         await mediaRequest(services, c),
-        (media) => captionsUrl(media, lang),
+        (_lesson, media) => (media === undefined ? undefined : captionsUrl(media, lang)),
         "captions",
       );
     });

@@ -144,6 +144,10 @@ export interface FixtureMedia {
 }
 
 export const FIXTURE_MEDIA: Readonly<Record<string, FixtureMedia>> = {
+  [FIXTURE_POSTER_URL]: {
+    contentType: "image/png",
+    body: () => new Uint8Array(readFileSync(FIXTURE_POSTER_FILE)),
+  },
   [FIXTURE_VIDEO_URL]: {
     contentType: "video/webm",
     body: () => new Uint8Array(readFileSync(FIXTURE_VIDEO_FILE)),

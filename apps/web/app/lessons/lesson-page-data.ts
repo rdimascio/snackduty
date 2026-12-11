@@ -10,7 +10,7 @@ import type {
   LessonAnswerResult,
   LessonPlayerEntry,
 } from "./lesson-experience-model";
-import { lessonCaptionsPath, lessonVideoPath } from "./lesson-media";
+import { lessonCaptionsPath, lessonPosterPath, lessonVideoPath } from "./lesson-media-paths";
 import { readTeamLesson } from "./lessons";
 import type { LessonServices, PathLesson } from "./lessons";
 
@@ -39,7 +39,7 @@ function playerEntry(
     slug: lesson.slug,
     number: lesson.number,
     title: lesson.title,
-    posterUrl: lesson.posterUrl,
+    posterUrl: lessonPosterPath(teamId, lesson),
     durationSeconds: lesson.durationSeconds,
     ...(media === undefined ? {} : { videoPath: lessonVideoPath(teamId, lesson) }),
     captions: (media?.captions ?? []).map((caption) => ({

@@ -53,7 +53,7 @@ const sections: readonly PolicySection[] = [
     points: [
       "Our email provider delivers sign-in links and team invitations. It receives the recipient's address and the email text.",
       "Our hosting provider runs the servers and stores the database.",
-      `Lesson pictures load from ${REEL_MEDIA_HOST}, which sees your network address when your browser loads them.`,
+      `Snackday's servers load lesson videos and pictures from ${REEL_MEDIA_HOST} and pass them to you, so your browser never connects to it.`,
     ],
   },
   {

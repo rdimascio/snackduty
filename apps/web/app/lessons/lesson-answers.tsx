@@ -3,6 +3,7 @@ import { useState } from "react";
 
 import { Check, Lock, PartyPopper, Play, RotateCcw, Trophy, X } from "lucide-react";
 
+import { lessonPosterPath } from "./lesson-media-paths";
 import { Avatar } from "../components/ui/avatar";
 import {
   buttonClass,
@@ -230,14 +231,14 @@ function FeedbackLine({ result }: { result: LessonAnswerResult | undefined }): R
   );
 }
 
-function EpisodeHeader({ lesson }: { lesson: LessonPathEntry }): ReactNode {
+function EpisodeHeader({ lesson, teamId }: { lesson: LessonPathEntry; teamId: string }): ReactNode {
   return (
     <div className="mt-5 grid items-center gap-4 sm:grid-cols-[15rem_1fr] sm:gap-5">
       <img
         alt={`Poster for ${lesson.title}`}
         className="aspect-video w-full rounded-2xl bg-muted object-cover ring-1 ring-border"
         loading="lazy"
-        src={lesson.posterUrl}
+        src={lessonPosterPath(teamId, lesson)}
       />
       <div>
         <p className="text-[0.8125rem] font-semibold tabular-nums text-muted-foreground">
@@ -473,7 +474,12 @@ function PathProgress({ states }: { states: readonly EpisodeState[] }): ReactNod
 
 const QUESTION_CARD_CLASS = "rounded-2xl border border-border bg-background/60 p-4 sm:p-5";
 
-export function LessonAnswersShell({ lessons, players, answers }: LessonAnswersProps): ReactNode {
+export function LessonAnswersShell({
+  lessons,
+  players,
+  answers,
+  teamId,
+}: LessonAnswersProps): ReactNode {
   const participantId = players[0]?.participantId;
   const states = episodeStates(lessons, answers, participantId);
   const lesson = selectedEpisode(lessons, states, undefined);
@@ -489,7 +495,7 @@ export function LessonAnswersShell({ lessons, players, answers }: LessonAnswersP
       <PathList lessons={lessons} selected={lesson} states={states} />
       {lesson === undefined ? null : (
         <>
-          <EpisodeHeader lesson={lesson} />
+          <EpisodeHeader lesson={lesson} teamId={teamId} />
           <QuizProgress answers={answers} lesson={lesson} participantId={participantId} />
           <ol aria-label="Lesson questions" className="mt-4 space-y-3">
             {lesson.quiz.map((item, index) => {
@@ -593,7 +599,7 @@ export function LessonAnswers({
       />
       {lesson === undefined ? null : (
         <>
-          <EpisodeHeader lesson={lesson} />
+          <EpisodeHeader lesson={lesson} teamId={teamId} />
           <QuizProgress answers={answers} lesson={lesson} participantId={participantId} />
           <ol aria-label="Lesson questions" className="mt-4 space-y-3">
             {lesson.quiz.map((item, index) => {

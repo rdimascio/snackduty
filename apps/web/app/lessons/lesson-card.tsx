@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 
 import { ArrowRight, Play, Sparkles, Trophy, Users } from "lucide-react";
 
+import { lessonPosterPath } from "./lesson-media-paths";
 import { CoachMascot } from "./coach-mascot";
 import { episodeDone, episodeStates, formatLessonDuration, LESSONS_HREF } from "./lesson-answers";
 import type { LessonAnswerPlayer, LessonAnswerResult } from "./lesson-answers";
@@ -57,7 +58,7 @@ function finishedLabel(count: number): string {
 }
 
 /** Home's compact "Lesson of the week" card; the lessons live in-app at `/app/lessons`. */
-export function LessonPathCard({ lessons, progress, players }: LessonCardProps): ReactNode {
+export function LessonPathCard({ lessons, progress, players, teamId }: LessonCardProps): ReactNode {
   const participantId = players[0]?.participantId;
   const featured = featuredLesson(lessons, progressAnswers(progress), participantId);
   if (featured === undefined) return null;
@@ -70,7 +71,7 @@ export function LessonPathCard({ lessons, progress, players }: LessonCardProps):
           alt={`Poster for ${lesson.title}`}
           className="lesson-home-poster-image"
           loading="lazy"
-          src={lesson.posterUrl}
+          src={lessonPosterPath(teamId, lesson)}
         />
         <span aria-hidden="true" className="lesson-home-play">
           <Play className="size-6 translate-x-0.5 fill-current" />

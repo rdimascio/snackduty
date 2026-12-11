@@ -8,7 +8,11 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { staticLessonCatalog } from "../app/lessons/catalog";
 import type { CatalogEpisode } from "../app/lessons/catalog";
-import { lessonCaptionsPath, lessonVideoPath } from "../app/lessons/lesson-media";
+import {
+  lessonCaptionsPath,
+  lessonPosterPath,
+  lessonVideoPath,
+} from "../app/lessons/lesson-media-paths";
 import type { MediaFetch } from "../app/lessons/lesson-media";
 import { parseReelEpisode } from "../app/lessons/reel-contract";
 import { createApplication } from "../app/lib/server/composition";
@@ -39,6 +43,8 @@ const VIDEO_URL = strikeOut.media.video;
 const CAPTIONS_URL = strikeOut.media.captions[0]?.url ?? "";
 const VIDEO_BYTES = new Uint8Array(Array.from({ length: 32 }, (_, index) => index));
 const CAPTIONS_TEXT = "WEBVTT\n\n1\n00:00:00.000 --> 00:00:01.000\nHi!\n";
+const POSTER_URL = strikeOut.lesson.posterUrl;
+const POSTER_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
 
 interface Recorded {
   readonly url: string;
@@ -49,6 +55,13 @@ let calls: Recorded[] = [];
 let upstream: (url: string, init: RequestInit) => Promise<Response>;
 
 function defaultUpstream(url: string, init: RequestInit): Promise<Response> {
+  if (url === POSTER_URL) {
+    return Promise.resolve(
+      new Response(POSTER_BYTES, {
+        headers: { "content-type": "image/jpeg", "content-length": String(POSTER_BYTES.length) },
+      }),
+    );
+  }
   if (url === CAPTIONS_URL) {
     return Promise.resolve(
       new Response(CAPTIONS_TEXT, { headers: { "content-type": "text/vtt" } }),
@@ -207,6 +220,18 @@ describe("same-origin lesson media routes", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("serves the manifest poster as an image from the same origin", async () => {
+    const cookie = await signIn();
+    const teamId = await ownedTeam(cookie);
+
+    const poster = await get(lessonPosterPath(teamId, strikeOut.lesson), { cookie });
+    expect(poster.status).toBe(200);
+    expect(header(poster, "content-type")).toBe("image/jpeg");
+    expect(header(poster, "cross-origin-resource-policy")).toBe("same-origin");
+    expect([...(await bodyBytes(poster))]).toEqual([...POSTER_BYTES]);
+    expect(calls.map((call) => call.url)).toEqual([POSTER_URL]);
+  });
+
   it("refuses a signed-out request with 401 and never fetches upstream", async () => {
     const cookie = await signIn();
     const teamId = await ownedTeam(cookie);
@@ -234,7 +259,7 @@ describe("same-origin lesson media routes", () => {
       lessonVideoPath(teamId, { seriesId: strikeOut.lesson.seriesId, slug: "not-an-episode" }),
       lessonVideoPath(teamId, { seriesId: "other-series", slug: strikeOut.lesson.slug }),
       lessonVideoPath(teamId, offOrigin.lesson),
-      `/media/lessons/${teamId}/${strikeOut.lesson.seriesId}/${strikeOut.lesson.slug}/poster`,
+      `/media/lessons/${teamId}/${strikeOut.lesson.seriesId}/${strikeOut.lesson.slug}/thumbnail`,
     ]) {
       const response = await get(path, { cookie });
       expect(`${path}: ${response.status}`).toBe(`${path}: 404`);

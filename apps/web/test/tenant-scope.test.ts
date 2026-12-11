@@ -279,6 +279,13 @@ const ROUTE_CASES: ReadonlyMap<string, RouteCase> = new Map<string, RouteCase>([
     },
   ],
   [
+    "GET /media/lessons/:teamId/:seriesId/:slug/poster",
+    {
+      path: (f) => `/media/lessons/${f.teamId}/blooper/run-to-first/poster`,
+      missing: BRAND_ROUTER_NOT_FOUND,
+    },
+  ],
+  [
     "GET /media/lessons/:teamId/:seriesId/:slug/captions/:lang",
     {
       path: (f) => `/media/lessons/${f.teamId}/blooper/run-to-first/captions/en`,

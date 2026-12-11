@@ -24,6 +24,7 @@ import {
   selectedEpisode,
   submitLessonAnswer,
 } from "../app/lessons/lesson-answers";
+import { lessonPosterPath } from "../app/lessons/lesson-media-paths";
 import { formatLessonDuration } from "../app/lessons/lesson-answers";
 import { lessonServices, recordLessonAnswer } from "../app/lessons/lessons";
 import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
@@ -730,7 +731,7 @@ describe("lesson path card on /app", () => {
   it("shows a compact lesson-of-the-week card that links in-app, with no feedback or answer key", async () => {
     const { app } = flagOn;
     const cookie = await signIn(app);
-    await seedTeam(app, cookie);
+    const { teamId } = await seedTeam(app, cookie);
 
     const page = await app.handle("GET", "/app", { headers: { cookie } });
     expect(page.status).toBe(200);
@@ -738,7 +739,8 @@ describe("lesson path card on /app", () => {
     expect(html).toContain('aria-label="Lessons"');
     const featured = currentLesson();
     expect(html).toContain(featured.title);
-    expect(html).toContain(featured.posterUrl);
+    expect(html).toContain(`src="${lessonPosterPath(teamId, featured)}"`);
+    expect(html).not.toContain(featured.posterUrl);
     expect(html).toContain(formatLessonDuration(featured.durationSeconds));
     expect(html).toContain('href="/app/lessons"');
     expect(html).not.toContain('target="_blank"');

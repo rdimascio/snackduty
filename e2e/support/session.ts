@@ -7,7 +7,7 @@ import type { BrowserContext, Page, Response } from "playwright-core";
 
 import { SEED_TIME_ZONE } from "../../apps/web/app/dev/seed-personas";
 import type { SeedPersonaKey } from "../../apps/web/app/dev/seed-personas";
-import { FIXTURE_POSTER_FILE, FIXTURE_POSTER_URL, isLoopback } from "./reel-fixture";
+import { isLoopback } from "./reel-fixture";
 import type { Brand, Scenario } from "./scenario";
 
 export type Role = SeedPersonaKey | "signed-out";
@@ -102,7 +102,7 @@ export async function openSession(
 
   context.on("request", (request) => {
     const url = request.url();
-    if (isLoopback(url) || url === FIXTURE_POSTER_URL) return;
+    if (isLoopback(url)) return;
     const from = request.redirectedFrom()?.url();
     found.push(
       from === undefined
@@ -116,9 +116,6 @@ export async function openSession(
     async (route) => {
       const url = route.request().url();
       if (isLoopback(url)) return route.continue();
-      if (url === FIXTURE_POSTER_URL) {
-        return route.fulfill({ path: FIXTURE_POSTER_FILE, contentType: "image/png" });
-      }
       return route.abort("blockedbyclient");
     },
   );
