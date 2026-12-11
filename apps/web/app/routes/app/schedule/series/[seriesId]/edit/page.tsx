@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
 
 import type { Context, PageDef, PageProps } from "@lesto/web";
+import { ArrowLeft } from "lucide-react";
 
+import { PageHeader } from "../../../../../../components/ui/page-header";
 import ScheduleEventFormIsland from "../../../../../../islands/schedule-event-form";
 import { scheduleHref } from "../../../../../../schedule/format";
 import {
@@ -12,7 +14,7 @@ import {
 } from "../../../../../../schedule/schedule-data";
 import { seriesFormValues } from "../../../../../../schedule/schedule-actions";
 import type { EventFormValues } from "../../../../../../schedule/schedule-actions";
-import { ScheduleFailure, ScheduleIntro } from "../../../../../../schedule/schedule-views";
+import { ScheduleFailure } from "../../../../../../schedule/schedule-views";
 import type { ScheduleFailureState } from "../../../../../../schedule/schedule-views";
 
 type Path = "/app/schedule/series/:seriesId/edit";
@@ -58,24 +60,34 @@ const load = async (c: Context<Path>): Promise<EditData> => {
   };
 };
 
+function BackLink({ href }: { href: string }): ReactNode {
+  return (
+    <nav aria-label="Breadcrumb">
+      <a
+        className="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-muted-foreground hover:bg-muted hover:text-foreground"
+        href={href}
+      >
+        <ArrowLeft aria-hidden="true" className="size-4" />
+        Schedule
+      </a>
+    </nav>
+  );
+}
+
 function EditSeries(data: PageProps<typeof load>): ReactNode {
   if (data.state !== "ready")
     return <ScheduleFailure backHref={data.backHref} state={data.state} />;
   const backHref = scheduleHref("/app/schedule", { teamId: data.teamId, seasonId: data.seasonId });
   return (
-    <div className="max-w-3xl">
-      <nav aria-label="Breadcrumb" className="text-sm">
-        <a
-          className="font-semibold text-primary underline-offset-4 hover:underline"
-          href={backHref}
-        >
-          ← {data.teamName} schedule
-        </a>
-      </nav>
-      <div className="mt-4">
-        <ScheduleIntro eyebrow="Edit series" title={data.seriesTitle} />
-      </div>
-      <div className="mt-8">
+    <div className="max-w-2xl">
+      <BackLink href={backHref} />
+      <PageHeader
+        className="mt-3"
+        context={`${data.teamName} · Edit series`}
+        description={`Times in ${data.timeZone}`}
+        title={data.seriesTitle}
+      />
+      <div className="mt-6">
         <ScheduleEventFormIsland
           cancelHref={backHref}
           detailHrefPrefix="/app/schedule/events/"

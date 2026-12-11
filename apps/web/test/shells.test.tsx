@@ -36,7 +36,9 @@ describe("Snackday route shells", () => {
 
     expect(html).toContain('aria-label="Team workspace"');
     expect(html).not.toContain('aria-disabled="true"');
-    expect(html).toContain("Workspace menu");
+    expect(html.match(/<nav aria-label="Team workspace"/gu)).toHaveLength(2);
+    expect(html).toContain('aria-label="Account"');
+    expect(html).not.toContain("Account setup pending");
     expect(html).toContain('id="main-content"');
   });
 

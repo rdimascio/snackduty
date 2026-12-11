@@ -1,10 +1,24 @@
 import type { ReactNode } from "react";
 
 import type { Context, PageDef, PageProps } from "@lesto/web";
+import {
+  ArrowLeft,
+  CalendarPlus,
+  Globe2,
+  MapPin,
+  NotebookText,
+  Pencil,
+  Repeat,
+  TriangleAlert,
+} from "lucide-react";
 
 import { ButtonLink } from "../../../../../components/ui/button";
+import { DateTile } from "../../../../../components/ui/date-tile";
+import { PageHeader, SectionHeading } from "../../../../../components/ui/page-header";
+import { cardClass } from "../../../../../components/ui/styles";
 import ScheduleAttendanceIsland from "../../../../../islands/schedule-attendance";
 import ScheduleCancelIsland from "../../../../../islands/schedule-cancel";
+import { cn } from "../../../../../lib/utils";
 import { dayLabel, repeatSummary, scheduleHref } from "../../../../../schedule/format";
 import {
   loadOccurrenceDetail,
@@ -48,12 +62,154 @@ const load = async (c: Context<Path>): Promise<DetailData> => {
   };
 };
 
-function Fact({ label, children }: { label: string; children: ReactNode }): ReactNode {
+type ReadyData = Extract<DetailData, { state: "ready" }>;
+
+function Fact({ icon, children }: { icon: ReactNode; children: ReactNode }): ReactNode {
   return (
-    <div>
-      <dt className="text-xs font-bold uppercase tracking-wider text-muted-foreground">{label}</dt>
-      <dd className="mt-1 break-words">{children}</dd>
-    </div>
+    <li className="flex items-start gap-2.5">
+      <span className="mt-0.5 shrink-0 text-muted-foreground">{icon}</span>
+      <div className="min-w-0 break-words">{children}</div>
+    </li>
+  );
+}
+
+const factIconClass = "size-4";
+
+function EventHero({ data }: { data: ReadyData }): ReactNode {
+  const { occurrence, series, season, teamId } = data;
+  const icsHref = `/api/teams/${encodeURIComponent(teamId)}/occurrences/${encodeURIComponent(occurrence.id)}/export`;
+  return (
+    <section aria-label="Event details" className={cn(cardClass, "p-4 sm:p-5")}>
+      <div className="flex items-start gap-4">
+        <DateTile
+          className="w-14"
+          localDate={occurrence.localDate}
+          tone={occurrence.cancelled ? "muted" : "strong"}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <KindBadge kind={occurrence.kind} />
+            {occurrence.cancelled ? <CancelledBadge /> : null}
+          </div>
+          <p className="mt-1.5 text-[1.0625rem] font-semibold leading-snug">
+            <time dateTime={occurrence.localDate}>{dayLabel(occurrence.localDate)}</time>
+          </p>
+          <p
+            className={cn(
+              "mt-0.5 text-[0.9375rem] tabular-nums",
+              occurrence.cancelled ? "text-muted-foreground line-through" : "text-foreground",
+            )}
+          >
+            {occurrence.timeRange}
+          </p>
+        </div>
+      </div>
+
+      {occurrence.cancelled ? (
+        <p
+          className="mt-4 flex items-start gap-2 rounded-xl bg-danger-soft px-3.5 py-3 text-sm text-danger"
+          role="note"
+        >
+          <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+          <span>
+            <span className="font-semibold">This date is cancelled.</span>{" "}
+            {occurrence.cancelledReason ?? ""}
+          </span>
+        </p>
+      ) : null}
+
+      <ul className="mt-4 space-y-2.5 border-t border-border pt-4 text-[0.9375rem]">
+        {occurrence.location === undefined ? null : (
+          <Fact icon={<MapPin aria-hidden="true" className={factIconClass} />}>
+            {occurrence.location}
+          </Fact>
+        )}
+        <Fact icon={<Repeat aria-hidden="true" className={factIconClass} />}>
+          {repeatSummary(series)}
+          <span className="text-muted-foreground"> · {season.label}</span>
+        </Fact>
+        <Fact icon={<Globe2 aria-hidden="true" className={factIconClass} />}>
+          <span className="text-muted-foreground">Times in {season.timeZone}</span>
+        </Fact>
+        {occurrence.notes === undefined ? null : (
+          <Fact icon={<NotebookText aria-hidden="true" className={factIconClass} />}>
+            <span className="whitespace-pre-line">{occurrence.notes}</span>
+          </Fact>
+        )}
+      </ul>
+
+      <div className="mt-4 border-t border-border pt-3">
+        <a
+          className="-mx-2 inline-flex min-h-11 items-center gap-2 rounded-lg px-2 text-sm font-semibold text-primary hover:bg-muted"
+          href={icsHref}
+        >
+          <CalendarPlus aria-hidden="true" className="size-4" />
+          Add to calendar (.ics)
+        </a>
+      </div>
+    </section>
+  );
+}
+
+function DutySection({ data }: { data: ReadyData }): ReactNode {
+  const { occurrence, season, teamId } = data;
+  return (
+    <section aria-labelledby="event-duty-title">
+      <SectionHeading id="event-duty-title" title="Snack duty" />
+      <div className={cn(cardClass, "mt-3 p-4 sm:p-5")}>
+        <DutyStatus
+          cancelled={occurrence.cancelled}
+          duties={occurrence.duties}
+          dutiesHref={scheduleHref("/app/duties", { teamId, seasonId: season.id })}
+        />
+      </div>
+    </section>
+  );
+}
+
+function CoachTools({ data }: { data: ReadyData }): ReactNode {
+  const { occurrence, series, teamId } = data;
+  return (
+    <section
+      aria-label="Coach tools"
+      className="rounded-2xl border border-dashed border-input p-4 sm:p-5"
+    >
+      <h2 className="text-sm font-semibold text-muted-foreground">Coach tools</h2>
+      <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start">
+        <ButtonLink
+          href={scheduleHref(`/app/schedule/series/${encodeURIComponent(series.id)}/edit`, {
+            teamId,
+          })}
+          variant="secondary"
+        >
+          <Pencil aria-hidden="true" className="-ml-1 size-4" />
+          Edit series
+        </ButtonLink>
+        {occurrence.cancelled ? null : (
+          <div className="sm:min-w-0 sm:flex-1">
+            <ScheduleCancelIsland
+              eventTitle={occurrence.title}
+              occurrenceId={occurrence.id}
+              teamId={teamId}
+            />
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function BackLink({ href }: { href: string }): ReactNode {
+  return (
+    <nav aria-label="Breadcrumb">
+      <a
+        className="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-muted-foreground hover:bg-muted hover:text-foreground"
+        href={href}
+      >
+        <ArrowLeft aria-hidden="true" className="size-4" />
+        Schedule
+      </a>
+    </nav>
   );
 }
 
@@ -61,126 +217,43 @@ function EventDetail(data: PageProps<typeof load>): ReactNode {
   if (data.state !== "ready")
     return <ScheduleFailure backHref={data.backHref} state={data.state} />;
 
-  const { occurrence, series, season, teamId } = data;
-  const selection = { teamId, seasonId: season.id };
-  const backHref = scheduleHref("/app/schedule", selection);
+  const { occurrence, season, teamId } = data;
+  const backHref = scheduleHref("/app/schedule", { teamId, seasonId: season.id });
+  const attendance = (
+    <ScheduleAttendanceIsland
+      attendance={data.attendance}
+      canManage={data.canManage}
+      cancelled={occurrence.cancelled}
+      occurrenceId={occurrence.id}
+      teamId={teamId}
+    />
+  );
   return (
-    <div>
-      <nav aria-label="Breadcrumb" className="text-sm">
-        <a
-          className="font-semibold text-primary underline-offset-4 hover:underline"
-          href={backHref}
-        >
-          ← {data.teamName} schedule
-        </a>
-      </nav>
-      <div className="mt-4 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0">
-          <div className="flex flex-wrap gap-1.5">
-            <KindBadge kind={occurrence.kind} />
-            {occurrence.cancelled ? <CancelledBadge /> : null}
-          </div>
-          <h1 className="mt-2 break-words text-3xl font-black tracking-tight sm:text-4xl">
+    <div className="max-w-3xl">
+      <BackLink href={backHref} />
+      <PageHeader
+        className="mt-3"
+        context={data.teamName}
+        title={
+          <span className={cn(occurrence.cancelled && "text-muted-foreground")}>
             {occurrence.title}
-          </h1>
-          <p className="mt-2 text-muted-foreground">
-            <time dateTime={occurrence.localDate}>{dayLabel(occurrence.localDate)}</time> ·{" "}
-            {occurrence.timeRange}
-          </p>
-        </div>
+          </span>
+        }
+      />
+      <div className="mt-6 space-y-8">
+        <EventHero data={data} />
         {data.canManage ? (
-          <ButtonLink
-            href={scheduleHref(`/app/schedule/series/${encodeURIComponent(series.id)}/edit`, {
-              teamId,
-            })}
-            variant="secondary"
-          >
-            Edit series
-          </ButtonLink>
-        ) : null}
-      </div>
-
-      {occurrence.cancelled ? (
-        <p className="mt-6 rounded-xl border border-destructive bg-card p-4 text-sm" role="note">
-          <span className="font-bold text-destructive">This date is cancelled.</span>{" "}
-          {occurrence.cancelledReason ?? ""}
-        </p>
-      ) : null}
-
-      <div className="mt-8 grid gap-6 lg:grid-cols-[1fr_20rem]">
-        <div className="min-w-0">
-          <ScheduleAttendanceIsland
-            attendance={data.attendance}
-            canManage={data.canManage}
-            cancelled={occurrence.cancelled}
-            occurrenceId={occurrence.id}
-            teamId={teamId}
-          />
-        </div>
-        <aside className="space-y-6">
-          <section
-            aria-labelledby="event-facts-title"
-            className="rounded-2xl border border-border bg-card p-5 shadow-sm"
-          >
-            <h2 className="text-lg font-bold" id="event-facts-title">
-              Details
-            </h2>
-            <dl className="mt-3 space-y-3 text-sm">
-              <Fact label="When">
-                {dayLabel(occurrence.localDate)}, {occurrence.timeRange}
-                <span className="block text-muted-foreground">{season.timeZone}</span>
-              </Fact>
-              {occurrence.location === undefined ? null : (
-                <Fact label="Location">{occurrence.location}</Fact>
-              )}
-              <Fact label="Repeats">{repeatSummary(series)}</Fact>
-              <Fact label="Season">{season.label}</Fact>
-              {occurrence.notes === undefined ? null : (
-                <Fact label="Notes">
-                  <span className="whitespace-pre-line">{occurrence.notes}</span>
-                </Fact>
-              )}
-            </dl>
-            <a
-              className="mt-4 inline-flex min-h-11 items-center text-sm font-semibold text-primary underline-offset-4 hover:underline"
-              href={`/api/teams/${encodeURIComponent(teamId)}/occurrences/${encodeURIComponent(occurrence.id)}/export`}
-            >
-              Add to calendar (.ics)
-            </a>
-          </section>
-          <section
-            aria-labelledby="event-duty-title"
-            className="rounded-2xl border border-border bg-card p-5 shadow-sm"
-          >
-            <h2 className="text-lg font-bold" id="event-duty-title">
-              Snack duty
-            </h2>
-            <div className="mt-3">
-              <DutyStatus
-                cancelled={occurrence.cancelled}
-                duties={occurrence.duties}
-                dutiesHref={scheduleHref("/app/duties", selection)}
-              />
-            </div>
-          </section>
-          {data.canManage && !occurrence.cancelled ? (
-            <section
-              aria-labelledby="event-cancel-title"
-              className="rounded-2xl border border-border bg-card p-5 shadow-sm"
-            >
-              <h2 className="text-lg font-bold" id="event-cancel-title">
-                Cancel this date
-              </h2>
-              <div className="mt-3">
-                <ScheduleCancelIsland
-                  eventTitle={occurrence.title}
-                  occurrenceId={occurrence.id}
-                  teamId={teamId}
-                />
-              </div>
-            </section>
-          ) : null}
-        </aside>
+          <>
+            <DutySection data={data} />
+            {attendance}
+            <CoachTools data={data} />
+          </>
+        ) : (
+          <>
+            {attendance}
+            <DutySection data={data} />
+          </>
+        )}
       </div>
     </div>
   );

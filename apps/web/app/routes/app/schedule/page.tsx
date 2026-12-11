@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import type { Context, PageDef, PageProps } from "@lesto/web";
+import { Download, Plus } from "lucide-react";
 
 import { EmptyState } from "../../../components/states/empty-state";
 import { ButtonLink } from "../../../components/ui/button";
@@ -75,12 +76,16 @@ const load = async (c: Context<"/app/schedule">): Promise<ScheduleData> => {
 function CoachActions({ selection }: { selection: ScheduleSelection }): ReactNode {
   return (
     <>
-      <ButtonLink href={scheduleHref("/app/schedule/new", selection)}>Create event</ButtonLink>
+      <ButtonLink href={scheduleHref("/app/schedule/new", selection)}>
+        <Plus aria-hidden="true" className="-ml-1 size-4" />
+        Create event
+      </ButtonLink>
       <ButtonLink
         download
         href={scheduleHref("/app/schedule/export", selection)}
         variant="secondary"
       >
+        <Download aria-hidden="true" className="-ml-1 size-4" />
         Export CSV
       </ButtonLink>
     </>
@@ -91,7 +96,7 @@ function SchedulePage(data: PageProps<typeof load>): ReactNode {
   if (data.state === "no-season") {
     return (
       <div>
-        <ScheduleIntro eyebrow="Schedule" lede="No active season" title={data.teamName} />
+        <ScheduleIntro eyebrow={data.teamName} lede="No active season" title="Schedule" />
         <ScopePicker current={data.selection} teams={data.teams} />
         <div className="mt-8">
           <EmptyState
@@ -110,21 +115,11 @@ function SchedulePage(data: PageProps<typeof load>): ReactNode {
     <div>
       <ScheduleIntro
         actions={data.canManage ? <CoachActions selection={selection} /> : undefined}
-        eyebrow="Schedule"
+        eyebrow={data.teamName}
         lede={`${data.seasonLabel} · Times in ${data.timeZone}`}
-        title={data.teamName}
+        title="Schedule"
       />
       <ScopePicker current={selection} teams={data.teams} />
-      <p className="mt-4 text-sm text-muted-foreground">
-        Snack duties are claimed on the{" "}
-        <a
-          className="font-semibold text-primary underline-offset-4 hover:underline"
-          href={scheduleHref("/app/duties", selection)}
-        >
-          Duties page
-        </a>
-        .
-      </p>
       {nothingYet ? (
         <div className="mt-8">
           <EmptyState
@@ -156,6 +151,7 @@ function SchedulePage(data: PageProps<typeof load>): ReactNode {
             selection={selection}
           />
           <DayGroups
+            collapsed
             empty={<p className="text-sm text-muted-foreground">No past events yet.</p>}
             groups={data.past}
             label="Past"

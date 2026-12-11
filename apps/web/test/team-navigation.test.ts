@@ -8,10 +8,10 @@ describe("sidebar sections", () => {
   it("lists the six app sections in order", () => {
     expect(appSections.map((section) => section.href)).toStrictEqual([
       "/app",
-      "/app/team",
-      "/app/roster",
       "/app/schedule",
       "/app/duties",
+      "/app/roster",
+      "/app/team",
       "/app/account",
     ]);
   });

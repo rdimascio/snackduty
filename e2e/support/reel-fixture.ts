@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { REEL_CATALOG_URL } from "../../apps/web/app/lessons/catalog";
@@ -13,6 +14,20 @@ export const FIXTURE_POSTER_FILE = fileURLToPath(
 );
 
 export const SECOND_FIXTURE_MANIFEST_URL = `${LEARN_ORIGIN}/e2e/second-fixture-episode.json`;
+
+export const FIXTURE_VIDEO_URL = `${REEL_MEDIA_ORIGIN}/e2e/fixture-video.webm`;
+export const FIXTURE_VIDEO_FILE = fileURLToPath(
+  new URL("./fixtures/lesson-video.webm", import.meta.url),
+);
+export const FIXTURE_CAPTIONS_URL = `${REEL_MEDIA_ORIGIN}/e2e/fixture.vtt`;
+export const FIXTURE_CAPTIONS_VTT = [
+  "WEBVTT",
+  "",
+  "1",
+  "00:00:00.000 --> 00:00:01.000",
+  "<v Coach>Get in ready position and watch the ball.",
+  "",
+].join("\n");
 
 export const FIXTURE_LESSON = {
   seriesId: "e2e-fixture-series",
@@ -47,9 +62,9 @@ const FIXTURE_EPISODE = {
     page: `${LEARN_ORIGIN}/e2e/ready-position/`,
   },
   media: {
-    video: `${REEL_MEDIA_ORIGIN}/e2e/fixture-video.mp4`,
+    video: FIXTURE_VIDEO_URL,
     poster: FIXTURE_POSTER_URL,
-    captions: [{ lang: "en", label: "English", url: `${REEL_MEDIA_ORIGIN}/e2e/fixture.vtt` }],
+    captions: [{ lang: "en", label: "English", url: FIXTURE_CAPTIONS_URL }],
     seconds: 60,
   },
   skills: ["ready-position", "watch-the-ball"],
@@ -121,6 +136,26 @@ export const FIXTURE_JSON: Readonly<Record<string, unknown>> = {
   [REEL_CATALOG_URL]: FIXTURE_CATALOG,
   [FIXTURE_MANIFEST_URL]: FIXTURE_EPISODE,
   [SECOND_FIXTURE_MANIFEST_URL]: SECOND_FIXTURE_EPISODE,
+};
+
+export interface FixtureMedia {
+  readonly contentType: string;
+  readonly body: () => Uint8Array<ArrayBuffer>;
+}
+
+export const FIXTURE_MEDIA: Readonly<Record<string, FixtureMedia>> = {
+  [FIXTURE_POSTER_URL]: {
+    contentType: "image/png",
+    body: () => new Uint8Array(readFileSync(FIXTURE_POSTER_FILE)),
+  },
+  [FIXTURE_VIDEO_URL]: {
+    contentType: "video/webm",
+    body: () => new Uint8Array(readFileSync(FIXTURE_VIDEO_FILE)),
+  },
+  [FIXTURE_CAPTIONS_URL]: {
+    contentType: "text/vtt",
+    body: () => new TextEncoder().encode(FIXTURE_CAPTIONS_VTT),
+  },
 };
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);

@@ -1,120 +1,110 @@
 import type { ReactNode } from "react";
 
-import LessonAnswersIsland from "../islands/lesson-answers";
-import { formatLessonDuration } from "./lesson-answers";
-import type { LessonAnswerPlayer, LessonPathEntry } from "./lesson-answers";
+import { ArrowRight, Play, Sparkles, Trophy, Users } from "lucide-react";
+
+import { lessonPosterPath } from "./lesson-media-paths";
+import { CoachMascot } from "./coach-mascot";
+import { episodeDone, episodeStates, formatLessonDuration, LESSONS_HREF } from "./lesson-answers";
+import type { LessonAnswerPlayer, LessonAnswerResult } from "./lesson-answers";
 import type { LessonCardData, PathLesson } from "./lessons";
 
 export interface LessonCardProps extends LessonCardData {
   readonly players: readonly LessonAnswerPlayer[];
 }
 
-function completedLabel(count: number): string {
-  return `${count} ${count === 1 ? "player" : "players"} finished this lesson`;
+function progressAnswers(progress: LessonCardData["progress"]): LessonAnswerResult[] {
+  return progress.flatMap((entry) =>
+    entry.answers.map((answer) => ({
+      participantId: answer.participantId,
+      seriesId: answer.seriesId,
+      episodeSlug: answer.episodeSlug,
+      quizId: answer.quizId,
+      answer: answer.answer,
+      outcome: answer.outcome,
+      feedback: answer.feedback,
+    })),
+  );
 }
 
-function pathEntry(lesson: PathLesson): LessonPathEntry {
+interface Featured {
+  readonly lesson: PathLesson;
+  readonly done: number;
+  readonly allDone: boolean;
+}
+
+function featuredLesson(
+  lessons: readonly PathLesson[],
+  answers: readonly LessonAnswerResult[],
+  participantId: string | undefined,
+): Featured | undefined {
+  const states = episodeStates(lessons, answers, participantId);
+  const next = states.indexOf("next");
+  const lesson = lessons[next] ?? lessons[0];
+  if (lesson === undefined) return undefined;
   return {
-    seriesId: lesson.seriesId,
-    slug: lesson.slug,
-    number: lesson.number,
-    title: lesson.title,
-    pageUrl: lesson.pageUrl,
-    posterUrl: lesson.posterUrl,
-    durationSeconds: lesson.durationSeconds,
-    quiz: lesson.quiz.map((item) => ({ id: item.id, prompt: item.prompt, choices: item.choices })),
+    lesson,
+    done: lessons.filter((entry) => episodeDone(entry, answers, participantId)).length,
+    allDone: next === -1,
   };
 }
 
-function PathOverview({ lessons }: { lessons: readonly PathLesson[] }): ReactNode {
-  return (
-    <ol aria-label="Lesson path" className="mt-4 space-y-4">
-      {lessons.map((lesson) => (
-        <li
-          className="grid gap-4 rounded-xl border border-border p-4 sm:grid-cols-[10rem_1fr]"
-          key={`${lesson.seriesId}/${lesson.slug}`}
-        >
-          <img
-            alt={`Poster for ${lesson.title}`}
-            className="aspect-video w-full rounded-lg object-cover"
-            loading="lazy"
-            src={lesson.posterUrl}
-          />
-          <div>
-            <h3 className="font-bold">
-              {lesson.number}. {lesson.title}
-            </h3>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {formatLessonDuration(lesson.durationSeconds)}
-            </p>
-            <a
-              className="mt-2 inline-block text-sm font-semibold text-primary"
-              href={lesson.pageUrl}
-              rel="noopener noreferrer"
-              target="_blank"
-            >
-              Watch
-            </a>
-            {lesson.completedParticipants === undefined ? null : (
-              <p className="mt-2 text-sm font-semibold">
-                {completedLabel(lesson.completedParticipants)}
-              </p>
-            )}
-          </div>
-        </li>
-      ))}
-    </ol>
-  );
+function callToAction(answering: boolean, allDone: boolean): string {
+  if (!answering) return "Watch lessons";
+  return allDone ? "Watch again" : "Start lesson";
 }
 
-function TeamProgress({ lessons }: { lessons: readonly PathLesson[] }): ReactNode {
-  const counted = lessons.flatMap((lesson) =>
-    lesson.completedParticipants === undefined
-      ? []
-      : [{ lesson, count: lesson.completedParticipants }],
-  );
-  if (counted.length === 0) return null;
-  return (
-    <ul aria-label="Team progress" className="mt-5 space-y-1 text-sm">
-      {counted.map(({ lesson, count }) => (
-        <li key={`${lesson.seriesId}/${lesson.slug}`}>
-          {lesson.number}. {lesson.title}: {completedLabel(count)}
-        </li>
-      ))}
-    </ul>
-  );
+function finishedLabel(count: number): string {
+  return `${count} ${count === 1 ? "player" : "players"} finished this lesson`;
 }
 
-export function LessonPathCard({ teamId, lessons, progress, players }: LessonCardProps): ReactNode {
-  const seriesTitle = lessons[0]?.seriesTitle ?? "Lessons";
+/** Home's compact "Lesson of the week" card; the lessons live in-app at `/app/lessons`. */
+export function LessonPathCard({ lessons, progress, players, teamId }: LessonCardProps): ReactNode {
+  const participantId = players[0]?.participantId;
+  const featured = featuredLesson(lessons, progressAnswers(progress), participantId);
+  if (featured === undefined) return null;
+  const { lesson, done, allDone } = featured;
+  const answering = participantId !== undefined;
   return (
-    <section
-      aria-label="Lessons"
-      className="rounded-2xl border border-border bg-card p-5 shadow-sm"
-    >
-      <p className="text-sm font-bold text-primary">Lessons</p>
-      <h2 className="mt-1 text-xl font-bold">{seriesTitle}</h2>
-      {players.length === 0 ? (
-        <PathOverview lessons={lessons} />
-      ) : (
-        <LessonAnswersIsland
-          answers={progress.flatMap((entry) =>
-            entry.answers.map((answer) => ({
-              participantId: answer.participantId,
-              seriesId: answer.seriesId,
-              episodeSlug: answer.episodeSlug,
-              quizId: answer.quizId,
-              answer: answer.answer,
-              outcome: answer.outcome,
-              feedback: answer.feedback,
-            })),
-          )}
-          lessons={lessons.map(pathEntry)}
-          players={players}
-          teamId={teamId}
+    <section aria-label="Lessons" className="lesson-surface lesson-home-card">
+      <div className="lesson-home-poster">
+        <img
+          alt={`Poster for ${lesson.title}`}
+          className="lesson-home-poster-image"
+          loading="lazy"
+          src={lessonPosterPath(teamId, lesson)}
         />
-      )}
-      {players.length === 0 ? null : <TeamProgress lessons={lessons} />}
+        <span aria-hidden="true" className="lesson-home-play">
+          <Play className="size-6 translate-x-0.5 fill-current" />
+        </span>
+      </div>
+      <div className="lesson-home-body">
+        <p className="lesson-pill">
+          <Sparkles aria-hidden="true" className="size-3.5" strokeWidth={2.5} />
+          Lesson of the week
+        </p>
+        <h2 className="lesson-home-title">{lesson.title}</h2>
+        <p className="lesson-home-meta">
+          {lesson.seriesTitle} · Lesson {lesson.number} ·{" "}
+          {formatLessonDuration(lesson.durationSeconds)}
+        </p>
+        {answering ? (
+          <p className="lesson-stat">
+            <Trophy aria-hidden="true" className="size-4" strokeWidth={2.5} />
+            {done} of {lessons.length} complete
+          </p>
+        ) : null}
+        {lesson.completedParticipants === undefined ? null : (
+          <p className="lesson-home-meta">
+            <Users aria-hidden="true" className="size-3.5" strokeWidth={2.25} />
+            {finishedLabel(lesson.completedParticipants)}
+          </p>
+        )}
+        <a className="lesson-btn lesson-btn-field lesson-home-cta" href={LESSONS_HREF}>
+          {callToAction(answering, allDone)}
+          <ArrowRight aria-hidden="true" className="size-5" strokeWidth={3} />
+        </a>
+      </div>
+      <CoachMascot className="lesson-home-mascot" />
     </section>
   );
 }

@@ -24,6 +24,7 @@ import {
   selectedEpisode,
   submitLessonAnswer,
 } from "../app/lessons/lesson-answers";
+import { lessonPosterPath } from "../app/lessons/lesson-media-paths";
 import { formatLessonDuration } from "../app/lessons/lesson-answers";
 import { lessonServices, recordLessonAnswer } from "../app/lessons/lessons";
 import { SNACKDAY_ORGANIZATION_ID } from "../app/lib/server/organizations";
@@ -727,31 +728,59 @@ describe("lesson completion records", () => {
 });
 
 describe("lesson path card on /app", () => {
-  it("lists every lesson with poster, duration, watch link and coach count, but no feedback or answer key", async () => {
+  it("shows a compact lesson-of-the-week card that links in-app, with no feedback or answer key", async () => {
     const { app } = flagOn;
     const cookie = await signIn(app);
-    await seedTeam(app, cookie);
+    const { teamId } = await seedTeam(app, cookie);
 
     const page = await app.handle("GET", "/app", { headers: { cookie } });
     expect(page.status).toBe(200);
     const html = await pageText(page);
     expect(html).toContain('aria-label="Lessons"');
+    const featured = currentLesson();
+    expect(html).toContain(featured.title);
+    expect(html).toContain(`src="${lessonPosterPath(teamId, featured)}"`);
+    expect(html).not.toContain(featured.posterUrl);
+    expect(html).toContain(formatLessonDuration(featured.durationSeconds));
+    expect(html).toContain('href="/app/lessons"');
+    expect(html).not.toContain('target="_blank"');
+    expect(html).not.toContain('href="https://learn.dimasciobaseball.com');
     for (const lesson of pilotPath()) {
-      expect(html).toContain(lesson.title);
-      expect(html).toContain(lesson.posterUrl);
-      expect(html).toContain(formatLessonDuration(lesson.durationSeconds));
-      expect(html).toContain(`href="${lesson.pageUrl}"`);
       for (const item of lesson.quiz) {
         expect(html).not.toContain(item.feedback.correct);
         expect(html).not.toContain(item.feedback.wrong);
       }
     }
-    expect(html).toContain("Watch");
-    expect(html.split("0 players finished this lesson")).toHaveLength(3);
+    expect(html.split("0 players finished this lesson")).toHaveLength(2);
     expect(html).not.toContain("LessonAnswers");
+    expect(html).not.toContain("LessonExperience");
   });
 
-  it("gives a managing guardian the answer island with the stored feedback line", async () => {
+  it("lists every lesson on /app/lessons with duration and coach count, in-app only, with no feedback or answer key", async () => {
+    const { app } = flagOn;
+    const cookie = await signIn(app);
+    await seedTeam(app, cookie);
+
+    const page = await app.handle("GET", "/app/lessons", { headers: { cookie } });
+    expect(page.status).toBe(200);
+    const html = await pageText(page);
+    expect(html).toContain('aria-label="Lesson path"');
+    expect(html).toContain("LessonExperience");
+    for (const lesson of pilotPath()) {
+      expect(html).toContain(lesson.title);
+      expect(html).toContain(formatLessonDuration(lesson.durationSeconds));
+      for (const item of lesson.quiz) {
+        expect(html).not.toContain(item.feedback.correct);
+        expect(html).not.toContain(item.feedback.wrong);
+        expect(html).not.toContain(`"answer":${item.answer}`);
+      }
+    }
+    expect(html.split("0 players finished<")).toHaveLength(3);
+    expect(html).not.toContain('target="_blank"');
+    expect(html).not.toContain('href="https://learn.dimasciobaseball.com');
+  });
+
+  it("gives a managing guardian the lesson island on /app/lessons with the stored feedback line", async () => {
     const { app } = flagOn;
     const ownerCookie = await signIn(app);
     const { teamId, participantIds } = await seedTeam(app, ownerCookie);
@@ -774,15 +803,16 @@ describe("lesson path card on /app", () => {
     ).toBe(200);
 
     const html = await pageText(
-      await app.handle("GET", "/app", { headers: { cookie: guardianCookie } }),
+      await app.handle("GET", "/app/lessons", { headers: { cookie: guardianCookie } }),
     );
-    expect(html).toContain('aria-label="Lessons"');
+    expect(html).toContain('aria-label="Lesson path"');
     expect(html).toContain(first.feedback.wrong);
     expect(html).not.toContain(first.feedback.correct);
     expect(html).not.toContain(second.feedback.correct);
     expect(html).not.toContain(second.feedback.wrong);
-    expect(html).toContain("LessonAnswers");
-    expect(html).not.toContain("players finished this lesson");
+    expect(html).toContain("LessonExperience");
+    expect(html).toContain("Answering for");
+    expect(html).not.toContain("players finished");
   });
 
   it("hides the card and the lesson API when the flag is off", async () => {
@@ -796,6 +826,16 @@ describe("lesson path card on /app", () => {
     expect(html).toContain("Coach Pitch Comets");
     expect(html).not.toContain('aria-label="Lessons"');
     expect(html).not.toContain("dimasciobaseball");
+
+    const lessonsPage = await app.handle("GET", "/app/lessons", { headers: { cookie } });
+    expect(lessonsPage.status).toBe(404);
+    expect(await pageText(lessonsPage)).not.toContain("blooper");
+    const video = await app.handle(
+      "GET",
+      `/media/lessons/${teamId}/blooper/its-ok-to-strike-out/video`,
+      { headers: { cookie } },
+    );
+    expect(video.status).toBe(404);
 
     const read = await app.handle("GET", `/api/teams/${teamId}/lessons/current`, {
       headers: { cookie },
@@ -1278,7 +1318,7 @@ describe("lesson answer island", () => {
     ]);
   });
 
-  it("renders the path with done, next and locked steps and the next episode's watch link", () => {
+  it("renders the path with done, next and locked steps and an in-app watch link", () => {
     const html = renderToStaticMarkup(
       createElement(LessonAnswers, {
         answers: [
@@ -1294,7 +1334,8 @@ describe("lesson answer island", () => {
     expect(html).toContain("Done");
     expect(html).toContain("Up next");
     expect(html).toContain("Locked");
-    expect(html).toContain('href="https://learn.dimasciobaseball.com/episodes/run-to-first/"');
+    expect(html).toContain('href="/app/lessons"');
+    expect(html).not.toContain("learn.dimasciobaseball.com");
     expect(html).toContain("Question where-to-run?");
     expect(html).not.toContain("Question third-check?");
   });

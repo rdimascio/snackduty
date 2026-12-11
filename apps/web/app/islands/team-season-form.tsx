@@ -3,13 +3,11 @@ import { useState } from "react";
 
 import { defineIsland } from "@lesto/ui";
 
+import { Plus } from "lucide-react";
+
+import { buttonClass, fieldClass, labelClass, noticeClass } from "../components/ui/styles";
+import { cn } from "../lib/utils";
 import { browserFetcher, createSeason } from "../team/team-actions";
-import {
-  inputClassName,
-  labelClassName,
-  primaryButtonClassName,
-  secondaryButtonClassName,
-} from "../team/team-view";
 
 type SeasonFormProps = {
   readonly teamId: string;
@@ -45,7 +43,8 @@ function SeasonForm({ teamId }: SeasonFormProps): ReactNode {
 
   if (!open) {
     return (
-      <button className={secondaryButtonClassName} onClick={() => setOpen(true)} type="button">
+      <button className={buttonClass("secondary")} onClick={() => setOpen(true)} type="button">
+        <Plus aria-hidden="true" className="-ml-1 size-4" strokeWidth={1.9} />
         Create a season
       </button>
     );
@@ -81,13 +80,14 @@ function SeasonForm({ teamId }: SeasonFormProps): ReactNode {
   return (
     <form
       aria-label="Create a season"
-      className="grid gap-4 rounded-xl border border-border p-4 sm:grid-cols-2"
+      className="grid gap-4 sm:grid-cols-2"
       onSubmit={(event) => void submit(event)}
     >
-      <label className={`${labelClassName} sm:col-span-2`}>
+      <h3 className="text-[0.9375rem] font-semibold sm:col-span-2">New season</h3>
+      <label className={cn(labelClass, "sm:col-span-2")}>
         Season name
         <input
-          className={inputClassName}
+          className={fieldClass}
           maxLength={80}
           name="label"
           onChange={(event) => setLabel(event.currentTarget.value)}
@@ -96,10 +96,10 @@ function SeasonForm({ teamId }: SeasonFormProps): ReactNode {
           value={label}
         />
       </label>
-      <label className={labelClassName}>
+      <label className={labelClass}>
         Start date
         <input
-          className={inputClassName}
+          className={fieldClass}
           name="startDate"
           onChange={(event) => setStartDate(event.currentTarget.value)}
           required
@@ -107,10 +107,10 @@ function SeasonForm({ teamId }: SeasonFormProps): ReactNode {
           value={startDate}
         />
       </label>
-      <label className={labelClassName}>
+      <label className={labelClass}>
         End date
         <input
-          className={inputClassName}
+          className={fieldClass}
           min={startDate === "" ? undefined : startDate}
           name="endDate"
           onChange={(event) => setEndDate(event.currentTarget.value)}
@@ -119,10 +119,10 @@ function SeasonForm({ teamId }: SeasonFormProps): ReactNode {
           value={endDate}
         />
       </label>
-      <label className={`${labelClassName} sm:col-span-2`}>
+      <label className={cn(labelClass, "sm:col-span-2")}>
         Time zone
         <input
-          className={inputClassName}
+          className={fieldClass}
           name="timeZone"
           onChange={(event) => setTimeZone(event.currentTarget.value)}
           required
@@ -130,16 +130,16 @@ function SeasonForm({ teamId }: SeasonFormProps): ReactNode {
         />
       </label>
       {error === undefined ? null : (
-        <p className="text-sm font-semibold text-destructive sm:col-span-2" role="alert">
+        <p className={cn(noticeClass.error, "sm:col-span-2")} role="alert">
           {error}
         </p>
       )}
       <div className="flex flex-wrap gap-2 sm:col-span-2">
-        <button className={primaryButtonClassName} disabled={pending} type="submit">
+        <button className={buttonClass("primary")} disabled={pending} type="submit">
           {pending ? "Creating…" : "Create season"}
         </button>
         <button
-          className={secondaryButtonClassName}
+          className={buttonClass("ghost")}
           disabled={pending}
           onClick={() => setOpen(false)}
           type="button"
@@ -153,7 +153,8 @@ function SeasonForm({ teamId }: SeasonFormProps): ReactNode {
 
 function SeasonFormFallback(): ReactNode {
   return (
-    <button className={secondaryButtonClassName} disabled type="button">
+    <button className={buttonClass("secondary")} disabled type="button">
+      <Plus aria-hidden="true" className="-ml-1 size-4" strokeWidth={1.9} />
       Create a season
     </button>
   );

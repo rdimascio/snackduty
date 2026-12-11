@@ -3,8 +3,16 @@ import { useEffect, useState } from "react";
 
 import { defineIsland } from "@lesto/ui";
 
-import { EmptyState } from "../components/states/empty-state";
-import { inputClassName, labelClassName, primaryButtonClassName } from "../team/team-view";
+import { CircleAlert, MailCheck } from "lucide-react";
+
+import {
+  buttonClass,
+  fieldClass,
+  hintClass,
+  labelClass,
+  noticeClass,
+} from "../components/ui/styles";
+import { cn } from "../lib/utils";
 
 type SignInState =
   | { readonly status: "loading" }
@@ -20,6 +28,7 @@ const jsonPost = {
 } as const;
 
 const SIGN_IN_PATH = "/sign-in";
+const LOADING_CLASS = "grid min-h-36 place-items-center text-sm text-muted-foreground";
 const SIGNED_IN_DESTINATION = "/app";
 
 async function postJson(path: string, body: unknown): Promise<Response | undefined> {
@@ -59,27 +68,28 @@ function RequestForm({ onSent }: { onSent: (email: string) => void }): ReactNode
   return (
     <form
       aria-label="Sign in with email"
-      className="mx-auto grid max-w-sm gap-4"
+      className="grid gap-4"
       onSubmit={(event) => void submit(event)}
     >
-      <label className={labelClassName}>
+      <label className={labelClass}>
         Email
         <input
           autoComplete="email"
-          className={inputClassName}
+          className={fieldClass}
           name="email"
           onChange={(event) => setEmail(event.currentTarget.value)}
+          placeholder="you@example.com"
           required
           type="email"
           value={email}
         />
       </label>
       {failure === undefined ? null : (
-        <p className="text-sm font-semibold text-destructive" role="alert">
+        <p className={noticeClass.error} role="alert">
           {failure}
         </p>
       )}
-      <button className={primaryButtonClassName} disabled={pending} type="submit">
+      <button className={buttonClass("primary", "md", "w-full")} disabled={pending} type="submit">
         {pending ? "Sending…" : "Email me a sign-in link"}
       </button>
     </form>
@@ -124,30 +134,32 @@ function ConfirmForm({
   return (
     <form
       aria-label="Confirm sign-in"
-      className="mx-auto grid max-w-sm gap-4"
+      className="grid gap-4"
       onSubmit={(event) => void submit(event)}
     >
-      <p className="text-center">
-        Sign in as <strong>{email}</strong>?
-      </p>
-      <p className="text-center text-sm text-muted-foreground">
-        If this is not your email address, close this page.
-      </p>
-      <label className={labelClassName}>
+      <div className="rounded-xl bg-muted px-3.5 py-3 text-center">
+        <p className="text-[0.9375rem]">
+          Sign in as <strong className="break-all font-semibold">{email}</strong>?
+        </p>
+        <p className="mt-1 text-[0.8125rem] text-muted-foreground">
+          If this is not your email address, close this page.
+        </p>
+      </div>
+      <label className={labelClass}>
         Your name (first sign-in only)
         <input
           autoComplete="name"
-          className={inputClassName}
+          className={fieldClass}
           maxLength={200}
           name="displayName"
           onChange={(event) => setDisplayName(event.currentTarget.value)}
           value={displayName}
         />
       </label>
-      <label className="flex items-start gap-2 text-sm">
+      <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-xl border border-input px-3.5 text-sm font-medium has-checked:border-primary has-checked:bg-accent">
         <input
           checked={adult}
-          className="mt-1"
+          className="size-4.5 shrink-0 accent-primary"
           name="adultConsent"
           onChange={(event) => setAdult(event.currentTarget.checked)}
           required
@@ -155,7 +167,7 @@ function ConfirmForm({
         />
         I am an adult (18 or older).
       </label>
-      <button className={primaryButtonClassName} disabled={pending} type="submit">
+      <button className={buttonClass("primary", "md", "w-full")} disabled={pending} type="submit">
         {pending ? "Signing in…" : "Sign in"}
       </button>
     </form>
@@ -184,7 +196,7 @@ function EmailSignIn(): ReactNode {
 
   if (state.status === "loading") {
     return (
-      <p aria-live="polite" className="text-center text-muted-foreground">
+      <p aria-live="polite" className={LOADING_CLASS}>
         Loading…
       </p>
     );
@@ -200,21 +212,32 @@ function EmailSignIn(): ReactNode {
   }
   if (state.status === "invalid") {
     return (
-      <div className="grid gap-8">
-        <EmptyState
-          description="It may have been used already or expired. Ask for a new link below."
-          title="This sign-in link is not valid"
-        />
+      <div className="grid gap-5">
+        <div className={cn(noticeClass.error, "flex items-start gap-2.5")} role="alert">
+          <CircleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" strokeWidth={2} />
+          <div>
+            <h2 className="font-semibold">This sign-in link is not valid</h2>
+            <p className="mt-0.5 font-normal">
+              It may have been used already or expired. Ask for a new link below.
+            </p>
+          </div>
+        </div>
         <RequestForm onSent={showSent} />
       </div>
     );
   }
   if (state.status === "sent") {
     return (
-      <EmptyState
-        description={`If ${state.email} can receive email, a sign-in link is on its way.`}
-        title="Check your email"
-      />
+      <div className="text-center" role="status">
+        <span className="mx-auto grid size-12 place-items-center rounded-full bg-accent text-accent-foreground">
+          <MailCheck aria-hidden="true" className="size-6" strokeWidth={1.9} />
+        </span>
+        <h2 className="mt-4 text-[1.0625rem] font-semibold">Check your email</h2>
+        <p className="mt-1 text-[0.9375rem] leading-6 text-muted-foreground">
+          {`If ${state.email} can receive email, a sign-in link is on its way.`}
+        </p>
+        <p className={cn(hintClass, "mt-4")}>The link works once and expires soon.</p>
+      </div>
     );
   }
 
@@ -223,7 +246,7 @@ function EmailSignIn(): ReactNode {
 
 function EmailSignInFallback(): ReactNode {
   return (
-    <p aria-live="polite" className="text-center text-muted-foreground">
+    <p aria-live="polite" className={LOADING_CLASS}>
       Loading…
     </p>
   );

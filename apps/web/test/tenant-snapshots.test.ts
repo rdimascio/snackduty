@@ -42,7 +42,7 @@ const POLICY_BY_LABEL: Readonly<Record<PolicyLabel, string>> = {
 };
 
 const SNACKDAY_HOME = "title=Snackday — youth sports, minus the chaos brand=none";
-const SNACKDAY_APP = "title=Team overview — Snackday brand=none";
+const SNACKDAY_APP = "title=Home — Snackday brand=none";
 const UNAUTHENTICATED = '{"error":"authentication required"}';
 const HTML = "text/html; charset=utf-8";
 const PLAIN = "text/plain";

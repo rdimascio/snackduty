@@ -38,14 +38,11 @@ const STRICT_DIRECTIVES: readonly Directive[] = [
 
 const NO_EXTRA_SOURCES: ExtraSources = {};
 
-/**
- * The only sources a module adds beyond the strict policy. Lesson posters come
- * from the Reel media origin until they are proxied same-origin.
- */
+/** The only sources a module adds beyond the strict policy. */
 const MODULE_EXTRA_SOURCES: Readonly<Record<OrganizationModule, ExtraSources>> = {
   teams: NO_EXTRA_SOURCES,
   cards: NO_EXTRA_SOURCES,
-  lessons: { "img-src": [REEL_MEDIA_ORIGIN] },
+  lessons: NO_EXTRA_SOURCES,
   booking: NO_EXTRA_SOURCES,
   articles: NO_EXTRA_SOURCES,
 };

@@ -269,7 +269,7 @@ describe("/app overview loader", () => {
       headers: { ...sameOrigin, cookie },
       body: {
         invitedRole: "adult",
-        inviteeLabel: "Casey's dad",
+        inviteeLabel: "Casey's stepfather",
         recipientBinding: { kind: "verified_email", email: "guardian@example.test" },
         participantId,
         relationship: "parent",
@@ -281,7 +281,7 @@ describe("/app overview loader", () => {
     expect(html).toContain("Guardian invitations");
     expect(html).toContain("1 invited");
     // The inviter's wording for the invitee quotes the child — it never renders.
-    expect(html).not.toContain("dad");
+    expect(html).not.toContain("stepfather");
   });
 
   it("resolves the signed-out state for unauthenticated and forged requests", async () => {
@@ -306,6 +306,7 @@ describe("/app overview loader", () => {
     const withoutSeason = await loadOverview(cookie);
     expect(withoutSeason).toEqual({
       state: "team",
+      firstName: "Development",
       teamName: "T-Ball Tigers",
       seasonLabel: undefined,
       roster: [],

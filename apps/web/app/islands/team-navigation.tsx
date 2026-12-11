@@ -2,15 +2,26 @@ import type { ReactNode } from "react";
 
 import { defineIsland } from "@lesto/ui";
 
-import { AppNavigationLinks, sectionForPath } from "../team/navigation";
+import { AppNavigationLinks, AppTabBarLinks, sectionForPath } from "../team/navigation";
 
-function TeamNavigation(): ReactNode {
-  const current = sectionForPath(globalThis.location?.pathname ?? "");
-  return <AppNavigationLinks {...(current === undefined ? {} : { current })} />;
+interface TeamNavigationProps {
+  readonly variant?: "sidebar" | "tabs";
 }
 
-function TeamNavigationFallback(): ReactNode {
-  return <AppNavigationLinks />;
+function Links({
+  variant,
+  current,
+}: TeamNavigationProps & { current: ReturnType<typeof sectionForPath> }): ReactNode {
+  const props = current === undefined ? {} : { current };
+  return variant === "tabs" ? <AppTabBarLinks {...props} /> : <AppNavigationLinks {...props} />;
+}
+
+function TeamNavigation({ variant = "sidebar" }: TeamNavigationProps): ReactNode {
+  return <Links current={sectionForPath(globalThis.location?.pathname ?? "")} variant={variant} />;
+}
+
+function TeamNavigationFallback({ variant = "sidebar" }: TeamNavigationProps): ReactNode {
+  return <Links current={undefined} variant={variant} />;
 }
 
 export default defineIsland({

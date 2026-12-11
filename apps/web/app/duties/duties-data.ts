@@ -10,6 +10,7 @@ import { accounts, authenticatedAdult, people } from "../lib/server/identity";
 import { listAccessibleTeams } from "../lib/server/team-reads";
 import { adultMemberships, manageableActiveTeam, teamAccess } from "../lib/server/teams";
 import type { TeamScope } from "../lib/server/teams";
+import { timeRangeLabel } from "../schedule/format";
 import { sortSlotsSnacksFirst } from "./duties-model";
 import type { DutiesBoardProps, DutyAdultOption, DutyOccurrenceView } from "./duties-model";
 
@@ -177,6 +178,8 @@ export async function loadDutiesPage(
       title: series.title,
       kind: series.kind,
       whenLabel: formatOccurrenceWhen(occurrence.startsAt, series.timeZone),
+      localDate: occurrence.localDate,
+      timeRange: timeRangeLabel(occurrence.startsAt, occurrence.durationMinutes, series.timeZone),
       ...(series.location === undefined ? {} : { location: series.location }),
       cancelled: occurrence.status === "cancelled",
       slots: sortSlotsSnacksFirst(

@@ -21,7 +21,7 @@ import { storedChildIdentityKey } from "../app/lib/server/people-identity";
 import { reelSkillMap, taxonomySkillForReelSkill } from "../app/skills/reel-skill-map";
 import { LessonAnswers, submitLessonAnswer } from "../app/lessons/lesson-answers";
 import type { AnswerPoster, LessonAnswerPrompt } from "../app/lessons/lesson-answers";
-import { areaLabel, LivePlayerCards } from "../app/skills/player-card";
+import { areaLabel, areaRatingText, LivePlayerCards } from "../app/skills/player-card";
 import type { PlayerCardEntry } from "../app/skills/player-card";
 import {
   applyPlayerCardUpdate,
@@ -762,7 +762,11 @@ describe("player card on /app", () => {
     expect(html).toContain('aria-label="Player card"');
     expect(html.indexOf('aria-label="Lessons"')).toBeLessThan(html.indexOf("Player card"));
     expect(html).toContain("Casey Kid");
-    expect(html).toContain(`<span class="text-2xl font-black">${card.overall}</span>`);
+    expect(html).toContain(`href="/app/roster/${casey}?team=`);
+    expect(html).not.toContain("ballplayer.");
+    expect(html).toMatch(
+      new RegExp(`<span class="font-display text-4xl[^"]*">${card.overall}</span>`, "u"),
+    );
     expect(html).toContain("Baserunning");
     expect(html).toContain("Infield");
     expect(html).toContain("Mental");
@@ -816,7 +820,7 @@ describe("player card on /app", () => {
     );
     const section = html.slice(
       html.indexOf('aria-label="Player card"'),
-      html.indexOf('aria-label="Roster"'),
+      html.indexOf('aria-labelledby="home-roster-title"'),
     );
     expect(section.split('<span class="text-muted-foreground">Overall </span>')).toHaveLength(3);
     expect(section).toContain("Casey Kid");
@@ -1033,7 +1037,7 @@ describe("lesson answer island mounted with the live player cards", () => {
 
   function expectedCardText(player: PlayerCardEntry): string {
     return `${player.label}Overall ${player.overall}${player.areas
-      .map((entry) => `${areaLabel(entry.area)}${entry.rating}`)
+      .map((entry) => `${areaLabel(entry.area)}${areaRatingText(entry.rating)}`)
       .join("")}`;
   }
 

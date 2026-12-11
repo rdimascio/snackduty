@@ -21,11 +21,12 @@ import { registerRuntimePages, withBrandPolicy, withRuntimeAssets } from "../run
 import { openEdgeFixture } from "./support/edge-worker";
 import type { EdgeFixture } from "./support/edge-worker";
 
-const SNACKDAY_POLICY =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https://media.dimasciobaseball.com; font-src 'self'; connect-src 'self'; media-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
-
-const BALLPLAYER_POLICY =
+const STRICT_POLICY =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; media-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+const SNACKDAY_POLICY = STRICT_POLICY;
+
+const BALLPLAYER_POLICY = STRICT_POLICY;
 
 const REQUIRED_DIRECTIVES = [
   "default-src",
@@ -44,9 +45,7 @@ const REQUIRED_DIRECTIVES = [
 
 const KEYWORD_SOURCES: ReadonlySet<string> = new Set(["'self'", "'none'"]);
 
-const SNACKDAY_ORIGIN_ALLOWANCE: Readonly<Record<string, readonly string[]>> = {
-  "img-src": ["https://media.dimasciobaseball.com"],
-};
+const SNACKDAY_ORIGIN_ALLOWANCE: Readonly<Record<string, readonly string[]>> = {};
 
 const SNACKDAY_HOST = "staging.snackduty.test";
 
@@ -133,15 +132,13 @@ function withHost(host: string, extra: Record<string, string> = {}): HandleOptio
 }
 
 describe("the brand policies", () => {
-  it("serves Snackday the Ballplayer policy plus the Reel media origin in img-src only", () => {
+  it("serves Snackday the same all-'self' policy as Ballplayer, lessons included", () => {
     expect(SNACKDAY_CONTENT_SECURITY_POLICY).toBe(SNACKDAY_POLICY);
     expect(BALLPLAYER_CONTENT_SECURITY_POLICY).toBe(BALLPLAYER_POLICY);
     expect(REEL_MEDIA_ORIGIN).toBe("https://media.dimasciobaseball.com");
-    expect(looseningsOf(SNACKDAY_CONTENT_SECURITY_POLICY, SNACKDAY_ORIGIN_ALLOWANCE)).toEqual([]);
+    expect(SNACKDAY_CONTENT_SECURITY_POLICY).not.toContain(REEL_MEDIA_ORIGIN);
+    expect(looseningsOf(SNACKDAY_CONTENT_SECURITY_POLICY)).toEqual([]);
     expect(looseningsOf(BALLPLAYER_CONTENT_SECURITY_POLICY)).toEqual([]);
-    expect(SNACKDAY_CONTENT_SECURITY_POLICY.replace(` ${REEL_MEDIA_ORIGIN}`, "")).toBe(
-      BALLPLAYER_CONTENT_SECURITY_POLICY,
-    );
   });
 
   it.each(REQUIRED_DIRECTIVES)("fails when %s gains any looser source", (name) => {
@@ -165,8 +162,8 @@ describe("the brand policies", () => {
     }
   });
 
-  it("fails when the Reel media origin reaches any directive other than img-src", () => {
-    for (const name of REQUIRED_DIRECTIVES.filter((directive) => directive !== "img-src")) {
+  it("fails when the Reel media origin reaches any directive", () => {
+    for (const name of REQUIRED_DIRECTIVES) {
       const loosened = SNACKDAY_CONTENT_SECURITY_POLICY.replace(
         new RegExp(`(^|; )${name} `, "u"),
         `$1${name} ${REEL_MEDIA_ORIGIN} `,
@@ -175,9 +172,6 @@ describe("the brand policies", () => {
         `${name} allows ${REEL_MEDIA_ORIGIN}`,
       ]);
     }
-    expect(looseningsOf(SNACKDAY_CONTENT_SECURITY_POLICY)).toEqual([
-      `img-src allows ${REEL_MEDIA_ORIGIN}`,
-    ]);
   });
 
   it("fails when a directive is removed", () => {

@@ -3,8 +3,10 @@ import { useState } from "react";
 
 import { defineIsland } from "@lesto/ui";
 
+import { buttonClass, cardClass, noticeClass } from "../components/ui/styles";
+import { cn } from "../lib/utils";
 import { browserFetcher, setCoCoach } from "../team/team-actions";
-import { MemberList, MemberRow, secondaryButtonClassName } from "../team/team-view";
+import { MemberList, MemberRow } from "../team/team-view";
 import type { MemberView } from "../team/team-view";
 
 type TeamMembersProps = {
@@ -47,7 +49,7 @@ function TeamMembers({ teamId, members: initial, viewerPersonId }: TeamMembersPr
     const grant = member.role === "adult";
     return (
       <button
-        className={secondaryButtonClassName}
+        className={buttonClass("secondary", "sm", "max-w-full whitespace-normal text-left")}
         disabled={pending !== undefined}
         onClick={() => void change(member, grant)}
         type="button"
@@ -63,7 +65,7 @@ function TeamMembers({ teamId, members: initial, viewerPersonId }: TeamMembersPr
 
   return (
     <div>
-      <ul aria-label="Adult members" className="divide-y divide-border">
+      <ul aria-label="Adult members" className={cn(cardClass, "divide-y divide-border")}>
         {members.map((member) => (
           <MemberRow
             action={action(member)}
@@ -75,7 +77,7 @@ function TeamMembers({ teamId, members: initial, viewerPersonId }: TeamMembersPr
       </ul>
       <p
         aria-live="polite"
-        className={`mt-3 text-sm ${message?.tone === "error" ? "font-semibold text-destructive" : "text-muted-foreground"}`}
+        className={message === undefined ? "sr-only" : cn("mt-3", noticeClass[message.tone])}
         role={message?.tone === "error" ? "alert" : "status"}
       >
         {message?.text ?? ""}
