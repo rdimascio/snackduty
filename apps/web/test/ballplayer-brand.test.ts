@@ -145,7 +145,7 @@ async function expectBallplayerApp(response: AnyLestoResponse, signIn: string): 
   expect(html).toContain("<title>Player cards — Ballplayer</title>");
   expect(html).toContain('data-brand="ballplayer"');
   expect(html).toContain(signIn);
-  expect(html).not.toContain("Team overview");
+  expect(html).not.toContain("Home — Snackday");
 }
 
 async function expectSnackdayPage(response: AnyLestoResponse, status: number): Promise<void> {

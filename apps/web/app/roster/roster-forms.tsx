@@ -2,6 +2,16 @@ import type { FormEvent, ReactNode } from "react";
 import { useState } from "react";
 
 import {
+  buttonClass,
+  fieldClass,
+  hintClass,
+  labelClass,
+  noticeClass,
+  pillClass,
+} from "../components/ui/styles";
+import type { PillTone } from "../components/ui/styles";
+import { cn } from "../lib/utils";
+import {
   addParticipant,
   commitRosterImport,
   committableRows,
@@ -19,13 +29,6 @@ import type {
   RosterPoster,
 } from "./roster-actions";
 
-export const inputClass =
-  "mt-1 block w-full rounded-lg border border-border bg-background px-3 py-2 text-base";
-export const primaryButtonClass =
-  "inline-flex min-h-11 items-center justify-center rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60";
-export const secondaryButtonClass =
-  "inline-flex min-h-11 items-center justify-center rounded-lg border border-border bg-card px-4 py-2 text-sm font-semibold shadow-sm hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60";
-
 function reloadPage(): void {
   window.location.reload();
 }
@@ -38,11 +41,11 @@ interface ActionHooks {
 function OutcomeLine({ outcome }: { outcome: ActionOutcome | undefined }): ReactNode {
   if (outcome === undefined) return null;
   return outcome.ok ? (
-    <p className="mt-3 text-sm font-semibold text-primary" role="status">
+    <p className={cn(noticeClass.ok, "mt-3")} role="status">
       {outcome.message}
     </p>
   ) : (
-    <p className="mt-3 text-sm font-semibold text-destructive" role="alert">
+    <p className={cn(noticeClass.error, "mt-3")} role="alert">
       {outcome.message}
     </p>
   );
@@ -60,24 +63,27 @@ export type AddParticipantProps = {
 
 function AddParticipantFields({ disabled }: { disabled: boolean }): ReactNode {
   return (
-    <div className="grid gap-3 sm:grid-cols-2 sm:items-end">
-      <label className="block text-sm font-semibold">
+    <div className="grid gap-4 sm:grid-cols-2">
+      <label className={labelClass}>
         Player name
         <input
           autoComplete="off"
-          className={inputClass}
+          className={fieldClass}
           disabled={disabled}
           name="displayName"
           required
           type="text"
         />
       </label>
-      <label className="block text-sm font-semibold">
-        Birth date <span className="font-normal text-muted-foreground">(optional)</span>
-        <input className={inputClass} disabled={disabled} name="birthDate" type="date" />
-      </label>
+      <div>
+        <label className={labelClass}>
+          Birth date <span className="font-normal text-muted-foreground">(optional)</span>
+          <input className={fieldClass} disabled={disabled} name="birthDate" type="date" />
+        </label>
+        <p className={hintClass}>The roster shows only the age.</p>
+      </div>
       <button
-        className={`${primaryButtonClass} sm:col-span-2 sm:justify-self-start`}
+        className={buttonClass("primary", "md", "sm:col-span-2 sm:justify-self-start")}
         disabled={disabled}
         type="submit"
       >
@@ -145,22 +151,22 @@ const relationshipLabels: Readonly<Record<GuardianRelationship, string>> = {
 
 function LinkGuardianFields({ disabled }: { disabled: boolean }): ReactNode {
   return (
-    <div className="grid gap-3 sm:grid-cols-2 sm:items-end">
-      <label className="block text-sm font-semibold">
+    <div className="grid gap-3 sm:grid-cols-2">
+      <label className={labelClass}>
         Guardian name
         <input
           autoComplete="off"
-          className={inputClass}
+          className={fieldClass}
           disabled={disabled}
           name="guardianName"
           required
           type="text"
         />
       </label>
-      <label className="block text-sm font-semibold">
+      <label className={labelClass}>
         Relationship
         <select
-          className={inputClass}
+          className={fieldClass}
           defaultValue="parent"
           disabled={disabled}
           name="relationship"
@@ -173,7 +179,7 @@ function LinkGuardianFields({ disabled }: { disabled: boolean }): ReactNode {
         </select>
       </label>
       <button
-        className={`${secondaryButtonClass} sm:col-span-2 sm:justify-self-start`}
+        className={buttonClass("secondary", "md", "sm:col-span-2 sm:justify-self-start")}
         disabled={disabled}
         type="submit"
       >
@@ -251,12 +257,12 @@ function ImportFields({
   onCsv?: (csv: string) => void;
 }): ReactNode {
   return (
-    <div className="space-y-3">
-      <label className="block text-sm font-semibold">
+    <div className="space-y-4">
+      <label className={labelClass}>
         CSV file
         <input
           accept=".csv,text/csv"
-          className="mt-1 block w-full text-sm file:mr-3 file:rounded-lg file:border file:border-border file:bg-card file:px-3 file:py-2 file:font-semibold"
+          className="mt-1.5 block w-full text-sm text-muted-foreground file:mr-3 file:min-h-9 file:cursor-pointer file:rounded-xl file:border file:border-input file:bg-card file:px-3 file:text-sm file:font-semibold file:text-foreground hover:file:bg-muted disabled:opacity-70"
           disabled={disabled}
           name="file"
           onChange={(event) => {
@@ -266,23 +272,25 @@ function ImportFields({
           type="file"
         />
       </label>
-      <label className="block text-sm font-semibold">
-        Or paste the rows
-        <textarea
-          className={`${inputClass} min-h-28 font-mono text-sm`}
-          disabled={disabled}
-          name="csv"
-          onChange={(event) => onCsv?.(event.currentTarget.value)}
-          placeholder={sampleHeader}
-          spellCheck={false}
-          value={csv}
-        />
-      </label>
-      <p className="text-xs text-muted-foreground">
-        Columns: child_name, birth_date (YYYY-MM-DD, optional), guardian1_name,
-        guardian1_relationship, guardian2_name, guardian2_relationship. Never include a child&apos;s
-        email address.
-      </p>
+      <div>
+        <label className={labelClass}>
+          Or paste the rows
+          <textarea
+            className={cn(fieldClass, "min-h-28 font-mono sm:text-[0.8125rem]")}
+            disabled={disabled}
+            name="csv"
+            onChange={(event) => onCsv?.(event.currentTarget.value)}
+            placeholder={sampleHeader}
+            spellCheck={false}
+            value={csv}
+          />
+        </label>
+        <p className={hintClass}>
+          Columns: child_name, birth_date (YYYY-MM-DD, optional), guardian1_name,
+          guardian1_relationship, guardian2_name, guardian2_relationship. Never include a
+          child&apos;s email address.
+        </p>
+      </div>
     </div>
   );
 }
@@ -291,7 +299,7 @@ export function RosterImportShell(_props: RosterImportProps): ReactNode {
   return (
     <form aria-label="Import a roster">
       <ImportFields disabled />
-      <button className={`${primaryButtonClass} mt-3`} disabled type="submit">
+      <button className={buttonClass("secondary", "md", "mt-4")} disabled type="submit">
         Preview import
       </button>
     </form>
@@ -304,8 +312,8 @@ function RejectionNotice({ rejection }: { rejection: ImportRejection }): ReactNo
     rejection.column === undefined ? undefined : `column ${rejection.column}`,
   ].filter((part): part is string => part !== undefined);
   return (
-    <div className="mt-4 rounded-xl border border-destructive/40 bg-destructive/5 p-4" role="alert">
-      <p className="font-semibold text-destructive">This file can&apos;t be imported.</p>
+    <div className="mt-4 rounded-xl border border-danger/25 bg-danger-soft p-4" role="alert">
+      <p className="font-semibold text-danger">This file can&apos;t be imported.</p>
       <p className="mt-1 text-sm">{rejection.error}</p>
       {position.length === 0 ? null : (
         <p className="mt-1 text-xs text-muted-foreground">At {position.join(", ")}.</p>
@@ -319,34 +327,40 @@ function RejectionNotice({ rejection }: { rejection: ImportRejection }): ReactNo
   );
 }
 
+function verdictTone(verdict: ImportPreview["rows"][number]["verdict"]): PillTone {
+  if (verdict === "valid") return "green";
+  if (verdict === "invalid") return "red";
+  return "neutral";
+}
+
 function PreviewTable({ preview }: { preview: ImportPreview }): ReactNode {
   const { summary } = preview;
   return (
     <div className="mt-4">
-      <p className="text-sm font-semibold" role="status">
+      <p className="text-sm font-semibold tabular-nums" role="status">
         {summary.valid} ready · {summary.duplicateInRoster} already on the roster ·{" "}
         {summary.duplicateInFile} repeated · {summary.invalid} need a fix
       </p>
       <div className="mt-3 overflow-x-auto rounded-xl border border-border">
         <table aria-label="Import preview" className="w-full text-left text-sm">
-          <thead className="bg-muted/60 text-xs uppercase tracking-wider text-muted-foreground">
+          <thead className="bg-muted text-[0.8125rem] text-muted-foreground">
             <tr>
-              <th className="px-3 py-2" scope="col">
+              <th className="px-3 py-2 font-medium" scope="col">
                 Line
               </th>
-              <th className="px-3 py-2" scope="col">
+              <th className="px-3 py-2 font-medium" scope="col">
                 Player
               </th>
-              <th className="px-3 py-2" scope="col">
+              <th className="px-3 py-2 font-medium" scope="col">
                 Status
               </th>
             </tr>
           </thead>
-          <tbody>
+          <tbody className="divide-y divide-border">
             {preview.rows.map((row) => (
-              <tr className="border-t border-border align-top" key={row.line}>
-                <td className="px-3 py-2 tabular-nums">{row.line}</td>
-                <td className="px-3 py-2">
+              <tr className="align-top" key={row.line}>
+                <td className="px-3 py-2.5 tabular-nums text-muted-foreground">{row.line}</td>
+                <td className="px-3 py-2.5">
                   {row.row === undefined ? (
                     <span className="text-muted-foreground">Hidden until fixed</span>
                   ) : (
@@ -362,20 +376,10 @@ function PreviewTable({ preview }: { preview: ImportPreview }): ReactNode {
                     </>
                   )}
                 </td>
-                <td className="px-3 py-2">
-                  <span
-                    className={
-                      row.verdict === "invalid"
-                        ? "font-semibold text-destructive"
-                        : row.verdict === "valid"
-                          ? "font-semibold text-primary"
-                          : "text-muted-foreground"
-                    }
-                  >
-                    {verdictLabel(row)}
-                  </span>
+                <td className="px-3 py-2.5">
+                  <span className={pillClass(verdictTone(row.verdict))}>{verdictLabel(row)}</span>
                   {row.issues === undefined || row.issues.length === 0 ? null : (
-                    <ul className="mt-1 list-disc pl-4 text-xs text-destructive">
+                    <ul className="mt-1.5 list-disc pl-4 text-xs leading-5 text-danger">
                       {row.issues.map((issue) => (
                         <li key={`${issue.field}:${issue.code}`}>{issueLabel(issue)}</li>
                       ))}
@@ -447,13 +451,13 @@ export function RosterImportForm({
   return (
     <form aria-label="Import a roster" onSubmit={(event) => void runPreview(event)}>
       <ImportFields csv={csv} disabled={pending} onCsv={changeCsv} />
-      <div className="mt-3 flex flex-wrap gap-2">
-        <button className={secondaryButtonClass} disabled={pending} type="submit">
+      <div className="mt-4 flex flex-wrap gap-2">
+        <button className={buttonClass("secondary")} disabled={pending} type="submit">
           Preview import
         </button>
         {preview === undefined ? null : (
           <button
-            className={primaryButtonClass}
+            className={buttonClass("primary")}
             disabled={pending || ready === 0}
             onClick={() => void confirm()}
             type="button"

@@ -1,7 +1,10 @@
 import type { ReactNode } from "react";
 import { useId, useState } from "react";
 
-import { inputClassName, labelClassName, secondaryButtonClassName } from "./team-view";
+import { Check, Copy } from "lucide-react";
+
+import { buttonClass, fieldClass, labelClass } from "../components/ui/styles";
+import { cn } from "../lib/utils";
 
 export function absoluteUrl(path: string): string {
   const origin = globalThis.location?.origin;
@@ -27,24 +30,31 @@ export function CopyField({ label, value }: { label: string; value: string }): R
     }
   }
 
+  const CopyIcon = state === "copied" ? Check : Copy;
+
   return (
     <div>
-      <label className={labelClassName} htmlFor={id}>
+      <label className={labelClass} htmlFor={id}>
         {label}
       </label>
-      <div className="mt-1 flex flex-col gap-2 sm:flex-row">
+      <div className="mt-1.5 flex flex-col gap-2 sm:flex-row">
         <input
-          className={`${inputClassName} mt-0 font-mono text-xs`}
+          className={cn(fieldClass, "mt-0 min-w-0 flex-1 bg-muted/40 font-mono text-xs sm:text-xs")}
           id={id}
           onFocus={(event) => event.currentTarget.select()}
           readOnly
           value={value}
         />
-        <button className={secondaryButtonClassName} onClick={() => void copy()} type="button">
+        <button
+          className={buttonClass("secondary", "md", "shrink-0")}
+          onClick={() => void copy()}
+          type="button"
+        >
+          <CopyIcon aria-hidden="true" className="-ml-0.5 size-4" strokeWidth={1.9} />
           {state === "copied" ? "Copied" : "Copy link"}
         </button>
       </div>
-      <p aria-live="polite" className="mt-1 text-xs text-muted-foreground" role="status">
+      <p aria-live="polite" className="mt-1.5 text-xs text-muted-foreground" role="status">
         {state === "copied"
           ? "Link copied."
           : state === "manual"

@@ -2,8 +2,13 @@ import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 
 import { defineIsland } from "@lesto/ui";
+import type { LucideIcon } from "lucide-react";
+import { CircleCheck, Link2Off, Unlink } from "lucide-react";
 
-import { EmptyState } from "../components/states/empty-state";
+import { Avatar } from "../components/ui/avatar";
+import { ButtonLink } from "../components/ui/button";
+import { buttonClass, noticeClass, pillClass } from "../components/ui/styles";
+import { cn } from "../lib/utils";
 
 /**
  * What the invitation resolved to. Every one of these is decided IN THE
@@ -50,6 +55,11 @@ function roleDescription(role: string): string {
   return role === "coach" ? "a co-coach" : "an adult member";
 }
 
+function roleTitle(role: string): string {
+  if (role === "owner") return "Owner";
+  return role === "coach" ? "Co-coach" : "Adult member";
+}
+
 const UNAUTHENTICATED = 401;
 
 const jsonPost = {
@@ -91,16 +101,40 @@ async function resolveToken(token: string): Promise<Landing> {
 
 function Resolving(): ReactNode {
   return (
-    <p aria-live="polite" className="text-center text-muted-foreground">
+    <p
+      aria-live="polite"
+      className="grid min-h-44 place-items-center text-sm text-muted-foreground"
+    >
       Checking your invitation…
     </p>
   );
 }
 
+function LinkProblem({
+  description,
+  icon: Icon,
+  title,
+}: {
+  description: string;
+  icon: LucideIcon;
+  title: string;
+}): ReactNode {
+  return (
+    <div className="text-center">
+      <span className="mx-auto grid size-12 place-items-center rounded-full bg-warning-soft text-warning">
+        <Icon aria-hidden="true" className="size-6" strokeWidth={1.9} />
+      </span>
+      <h1 className="mt-4 font-display text-xl font-bold tracking-tight">{title}</h1>
+      <p className="mt-1.5 text-[0.9375rem] leading-6 text-muted-foreground">{description}</p>
+    </div>
+  );
+}
+
 function Invalid(): ReactNode {
   return (
-    <EmptyState
+    <LinkProblem
       description="It may have been used, replaced, or expired. Ask the person who invited you to send a fresh link."
+      icon={Link2Off}
       title="This invite link isn't valid"
     />
   );
@@ -115,8 +149,9 @@ function Invalid(): ReactNode {
  */
 function NoToken(): ReactNode {
   return (
-    <EmptyState
+    <LinkProblem
       description="Some email apps trim the end of a link. Ask the person who invited you to send a fresh one, and open it directly."
+      icon={Unlink}
       title="This link didn't carry its code"
     />
   );
@@ -125,25 +160,24 @@ function NoToken(): ReactNode {
 function Accepted({ grantedRole, teamName }: { grantedRole: string; teamName: string }): ReactNode {
   return (
     <div className="text-center">
-      <p className="text-sm font-bold text-primary">Invitation accepted</p>
-      <h1 className="mt-1 text-3xl font-black tracking-tight sm:text-4xl">
+      <span className="mx-auto grid size-12 place-items-center rounded-full bg-success-soft text-success">
+        <CircleCheck aria-hidden="true" className="size-6" strokeWidth={2} />
+      </span>
+      <p className="mt-4 text-sm font-semibold text-success">Invitation accepted</p>
+      <h1 className="mt-1 break-words font-display text-[1.75rem] font-bold leading-tight tracking-tight">
         You&apos;re on {teamName}
       </h1>
-      <p className="mt-2 text-muted-foreground">You joined as {roleDescription(grantedRole)}.</p>
-      <div className="mt-8">
-        <a
-          className="inline-flex min-h-11 items-center justify-center rounded-lg bg-primary px-5 py-2 text-sm font-semibold text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
-          href="/app"
-        >
-          Go to your team overview
-        </a>
-      </div>
+      <p className="mt-1.5 text-[0.9375rem] text-muted-foreground">
+        You joined as {roleDescription(grantedRole)}.
+      </p>
+      <ButtonLink className="mt-6 w-full" href="/app">
+        Go to your team overview
+      </ButtonLink>
     </div>
   );
 }
 
-const actionClassName =
-  "inline-flex min-h-11 cursor-pointer items-center justify-center rounded-lg bg-primary px-5 py-2 text-sm font-semibold text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60";
+const actionClassName = buttonClass("primary", "md", "w-full cursor-pointer");
 
 /**
  * The whole client-resolved invitation landing.
@@ -227,12 +261,12 @@ function InviteLanding({ signedIn: sessionAtLoad }: { signedIn: boolean }): Reac
 
     return (
       <>
-        <p className="text-sm text-muted-foreground">
+        <p className="rounded-xl bg-muted px-3.5 py-3 text-left text-sm leading-5 text-muted-foreground">
           Sign in with the email address this invitation was sent to. Keep this page open, then come
           back and accept. Only the intended recipient can accept it.
         </p>
         <a
-          className="font-semibold text-primary underline"
+          className={buttonClass("secondary", "md", "w-full")}
           href="/sign-in"
           rel="noopener"
           target="_blank"
@@ -248,7 +282,7 @@ function InviteLanding({ signedIn: sessionAtLoad }: { signedIn: boolean }): Reac
           {pending ? "Accepting…" : "I have signed in — accept invitation"}
         </button>
         {needsSignIn ? (
-          <p className="text-sm font-semibold text-destructive" role="alert">
+          <p className={cn(noticeClass.error, "w-full")} role="alert">
             You are not signed in yet. Open the sign-in link from your email first.
           </p>
         ) : null}
@@ -265,12 +299,18 @@ function InviteLanding({ signedIn: sessionAtLoad }: { signedIn: boolean }): Reac
 
   return (
     <div className="text-center">
-      <p className="text-sm font-bold text-primary">You&apos;re invited</p>
-      <h1 className="mt-1 text-3xl font-black tracking-tight sm:text-4xl">{landing.teamName}</h1>
-      <p className="mt-2 text-muted-foreground">
+      <Avatar className="mx-auto" name={landing.teamName} size="lg" />
+      <p className="mt-4 text-sm font-semibold text-primary">You&apos;re invited</p>
+      <h1 className="mt-1 break-words font-display text-[1.75rem] font-bold leading-tight tracking-tight">
+        {landing.teamName}
+      </h1>
+      <p className="mt-1.5 text-[0.9375rem] leading-6 text-muted-foreground">
         {landing.inviterDisplayName} invited you to join as {roleDescription(landing.invitedRole)}.
       </p>
-      <div className="mt-8 flex flex-col items-center gap-3">{affordance()}</div>
+      <p className="mt-3">
+        <span className={pillClass("sun")}>Role: {roleTitle(landing.invitedRole)}</span>
+      </p>
+      <div className="mt-6 flex flex-col items-center gap-3">{affordance()}</div>
     </div>
   );
 }

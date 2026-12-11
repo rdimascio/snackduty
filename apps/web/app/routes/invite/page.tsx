@@ -1,12 +1,14 @@
 import type { ReactNode } from "react";
 
 import type { Context, PageDef } from "@lesto/web";
+import { Smartphone } from "lucide-react";
 
-import { Brand } from "../../components/brand";
-import { EmptyState } from "../../components/states/empty-state";
+import { BrandMark } from "../../components/brand";
+import { cardClass } from "../../components/ui/styles";
 import InviteLanding from "../../islands/invite-landing";
 import { appServices } from "../../lib/server/app-services";
 import { authenticatedAdult } from "../../lib/server/identity";
+import { cn } from "../../lib/utils";
 
 type InviteData =
   | { readonly state: "app-only" }
@@ -41,21 +43,37 @@ const load = async (c: Context<"/invite">): Promise<InviteData> => {
 
 function InviteShell({ children }: { children: ReactNode }): ReactNode {
   return (
-    <main className="mx-auto max-w-2xl px-5 py-16 lg:py-24" id="main-content" tabIndex={-1}>
-      <div className="mb-10 flex justify-center">
-        <Brand />
+    <main
+      className="flex min-h-dvh flex-col items-center justify-center px-4 py-12 sm:py-16"
+      id="main-content"
+      tabIndex={-1}
+    >
+      <div className="w-full max-w-sm">
+        <a aria-label="Snackday home" className="mx-auto block w-fit rounded-xl" href="/">
+          <BrandMark className="size-12" />
+        </a>
+        <div className={cn(cardClass, "mt-7 p-5 sm:p-6")}>{children}</div>
+        <p className="mt-6 text-center text-[0.8125rem] leading-5 text-muted-foreground">
+          Snackday keeps a youth team&apos;s schedule, RSVPs and duties in one place.
+        </p>
       </div>
-      {children}
     </main>
   );
 }
 
 function AppOnly(): ReactNode {
   return (
-    <EmptyState
-      description="This invitation can't be shown here. Open the link in the Snackday app to see it."
-      title="Open this link in the app"
-    />
+    <div className="text-center">
+      <span className="mx-auto grid size-12 place-items-center rounded-full bg-secondary text-secondary-foreground">
+        <Smartphone aria-hidden="true" className="size-6" strokeWidth={1.9} />
+      </span>
+      <h1 className="mt-4 font-display text-xl font-bold tracking-tight">
+        Open this link in the app
+      </h1>
+      <p className="mt-1.5 text-[0.9375rem] leading-6 text-muted-foreground">
+        This invitation can&apos;t be shown here. Open the link in the Snackday app to see it.
+      </p>
+    </div>
   );
 }
 
@@ -75,7 +93,7 @@ function InvitePage(data: InviteData): ReactNode {
           decides it is only ever readable by script. Say so plainly rather
           than leaving a scripting-disabled visitor at a blank panel. */}
       <noscript>
-        <p className="mt-6 text-center text-sm text-muted-foreground">
+        <p className="mt-4 text-center text-sm text-muted-foreground">
           This invitation is read in your browser, so it needs JavaScript. Turn it on and reload, or
           open the link in the Snackday app.
         </p>

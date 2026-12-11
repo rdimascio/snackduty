@@ -6,8 +6,12 @@ import { ACCOUNT_ERASE_CONFIRMATION } from "@snackday/domain";
 import { loadAccountPage } from "../../../account/account-data";
 import type { AccountPageData } from "../../../account/account-data";
 import { EmptyState } from "../../../components/states/empty-state";
+import { Avatar } from "../../../components/ui/avatar";
+import { PageHeader } from "../../../components/ui/page-header";
+import { cardClass, linkClass } from "../../../components/ui/styles";
 import AccountErasure from "../../../islands/account-erasure";
 import { appServices } from "../../../lib/server/app-services";
+import { cn } from "../../../lib/utils";
 
 const load = async (c: Context<"/app/account">): Promise<AccountPageData> => {
   const services = appServices(c);
@@ -15,20 +19,33 @@ const load = async (c: Context<"/app/account">): Promise<AccountPageData> => {
   return loadAccountPage(services, c.header("cookie"));
 };
 
+function Profile({ displayName }: { displayName: string }): ReactNode {
+  return (
+    <section aria-label="Profile" className={cn(cardClass, "flex items-center gap-4 p-4 sm:p-5")}>
+      <Avatar name={displayName} size="lg" />
+      <div className="min-w-0">
+        <p className="break-words text-[1.0625rem] font-semibold">{displayName}</p>
+        <p className="mt-0.5 text-[0.8125rem] text-muted-foreground">Signed in to Snackday</p>
+      </div>
+    </section>
+  );
+}
+
 function AccountPage(data: AccountPageData): ReactNode {
   return (
     <div className="max-w-2xl">
-      <p className="text-sm font-bold text-primary">Account</p>
-      <h1 className="mt-1 text-3xl font-black tracking-tight sm:text-4xl">
-        {data.state === "account" ? data.displayName : "Account"}
-      </h1>
-      <p className="mt-2 text-muted-foreground">
-        Read what we keep and why in the{" "}
-        <a className="font-semibold text-primary underline" href="/privacy">
-          privacy policy
-        </a>
-        .
-      </p>
+      <PageHeader
+        description={
+          <>
+            Read what we keep and why in the{" "}
+            <a className={linkClass} href="/privacy">
+              privacy policy
+            </a>
+            .
+          </>
+        }
+        title="Account"
+      />
       <div className="mt-8">
         {data.state === "signed-out" ? (
           <EmptyState
@@ -36,7 +53,10 @@ function AccountPage(data: AccountPageData): ReactNode {
             title="Signed out"
           />
         ) : (
-          <AccountErasure confirmation={ACCOUNT_ERASE_CONFIRMATION} managed={data.children} />
+          <div className="space-y-10">
+            <Profile displayName={data.displayName} />
+            <AccountErasure confirmation={ACCOUNT_ERASE_CONFIRMATION} managed={data.children} />
+          </div>
         )}
       </div>
     </div>

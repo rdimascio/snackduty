@@ -1,6 +1,16 @@
 import type { FormEvent, ReactNode } from "react";
 import { useState } from "react";
 
+import { CircleCheck, Send } from "lucide-react";
+
+import {
+  buttonClass,
+  cardClass,
+  fieldClass,
+  labelClass,
+  noticeClass,
+} from "../components/ui/styles";
+import { cn } from "../lib/utils";
 import { absoluteUrl, CopyField } from "./copy-field";
 import {
   browserFetcher,
@@ -11,14 +21,11 @@ import {
 } from "./team-actions";
 import type { Fetcher, InvitationView } from "./team-actions";
 import {
-  dangerButtonClassName,
-  InvitationSummary,
-  inputClassName,
+  InvitationRow,
   isOpenInvitation,
-  labelClassName,
+  NoPendingInvitations,
   OpenInvitationList,
-  primaryButtonClassName,
-  secondaryButtonClassName,
+  PendingHeading,
 } from "./team-view";
 
 export type TeamInvitationsProps = {
@@ -131,13 +138,16 @@ export function TeamInvitationsPanel({
     <div className="space-y-6">
       <form
         aria-label="Send an invitation"
-        className="grid gap-4 rounded-xl border border-border p-4 sm:grid-cols-2"
+        className={cn(
+          cardClass,
+          "grid gap-4 p-4 sm:grid-cols-2 sm:p-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_10rem_auto] lg:items-end",
+        )}
         onSubmit={(event) => void send(event)}
       >
-        <label className={labelClassName}>
+        <label className={labelClass}>
           Name
           <input
-            className={inputClassName}
+            className={fieldClass}
             maxLength={80}
             name="inviteeLabel"
             onChange={(event) => setInviteeLabel(event.currentTarget.value)}
@@ -146,11 +156,11 @@ export function TeamInvitationsPanel({
             value={inviteeLabel}
           />
         </label>
-        <label className={labelClassName}>
+        <label className={labelClass}>
           Email
           <input
             autoComplete="off"
-            className={inputClassName}
+            className={fieldClass}
             name="email"
             onChange={(event) => setEmail(event.currentTarget.value)}
             placeholder="jordan@example.com"
@@ -159,10 +169,10 @@ export function TeamInvitationsPanel({
             value={email}
           />
         </label>
-        <label className={labelClassName}>
+        <label className={labelClass}>
           Role
           <select
-            className={inputClassName}
+            className={fieldClass}
             name="invitedRole"
             onChange={(event) =>
               setInvitedRole(event.currentTarget.value === "owner" ? "owner" : "adult")
@@ -174,7 +184,12 @@ export function TeamInvitationsPanel({
           </select>
         </label>
         <div className="flex items-end">
-          <button className={primaryButtonClassName} disabled={busy} type="submit">
+          <button
+            className={buttonClass("primary", "md", "w-full sm:w-auto")}
+            disabled={busy}
+            type="submit"
+          >
+            <Send aria-hidden="true" className="-ml-0.5 size-4" strokeWidth={1.9} />
             {pending === "send" ? "Sending…" : "Send invitation"}
           </button>
         </div>
@@ -182,12 +197,15 @@ export function TeamInvitationsPanel({
 
       <div aria-live="polite">
         {notice === undefined ? null : notice.tone === "error" ? (
-          <p className="text-sm font-semibold text-destructive" role="alert">
+          <p className={noticeClass.error} role="alert">
             {notice.text}
           </p>
         ) : (
-          <div className="space-y-3 rounded-xl bg-muted/60 p-4" role="status">
-            <p className="text-sm font-semibold">{notice.text}</p>
+          <div className={cn(cardClass, "space-y-4 p-4 sm:p-5")} role="status">
+            <p className="flex items-start gap-2 text-sm font-semibold text-success">
+              <CircleCheck aria-hidden="true" className="mt-0.5 size-4 shrink-0" strokeWidth={2} />
+              {notice.text}
+            </p>
             {notice.link === undefined ? null : (
               <CopyField
                 label="Invite link (development delivery)"
@@ -198,44 +216,44 @@ export function TeamInvitationsPanel({
         )}
       </div>
 
-      <div>
-        <h3 className="font-bold">Pending invitations</h3>
+      <div className="space-y-3">
+        <PendingHeading count={open.length} />
         {listStale ? (
-          <p className="mt-2 text-sm font-semibold text-destructive" role="alert">
+          <p className={noticeClass.error} role="alert">
             {staleListMessage}
           </p>
         ) : null}
         {open.length === 0 ? (
-          <p className="mt-2 text-sm text-muted-foreground">No pending invitations.</p>
+          <NoPendingInvitations />
         ) : (
-          <ul aria-label="Pending invitations" className="mt-2 divide-y divide-border">
+          <ul aria-label="Pending invitations" className={cn(cardClass, "divide-y divide-border")}>
             {open.map((invitation) => (
-              <li
-                className="flex flex-wrap items-center justify-between gap-3 py-3"
+              <InvitationRow
+                actions={
+                  <>
+                    <button
+                      className={buttonClass("secondary", "sm")}
+                      disabled={busy}
+                      onClick={() => void resend(invitation)}
+                      type="button"
+                    >
+                      {pending === invitation.id ? "Working…" : "Resend"}
+                      <span className="sr-only"> invitation for {invitation.inviteeLabel}</span>
+                    </button>
+                    <button
+                      className={buttonClass("danger", "sm")}
+                      disabled={busy}
+                      onClick={() => void revoke(invitation)}
+                      type="button"
+                    >
+                      Revoke
+                      <span className="sr-only"> invitation for {invitation.inviteeLabel}</span>
+                    </button>
+                  </>
+                }
+                invitation={invitation}
                 key={invitation.id}
-              >
-                <InvitationSummary invitation={invitation} />
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    className={secondaryButtonClassName}
-                    disabled={busy}
-                    onClick={() => void resend(invitation)}
-                    type="button"
-                  >
-                    {pending === invitation.id ? "Working…" : "Resend"}
-                    <span className="sr-only"> invitation for {invitation.inviteeLabel}</span>
-                  </button>
-                  <button
-                    className={dangerButtonClassName}
-                    disabled={busy}
-                    onClick={() => void revoke(invitation)}
-                    type="button"
-                  >
-                    Revoke
-                    <span className="sr-only"> invitation for {invitation.inviteeLabel}</span>
-                  </button>
-                </div>
-              </li>
+              />
             ))}
           </ul>
         )}
@@ -246,11 +264,9 @@ export function TeamInvitationsPanel({
 
 export function TeamInvitationsFallback({ invitations }: TeamInvitationsProps): ReactNode {
   return (
-    <div>
-      <h3 className="font-bold">Pending invitations</h3>
-      <div className="mt-2">
-        <OpenInvitationList invitations={invitations} />
-      </div>
+    <div className="space-y-3">
+      <PendingHeading count={invitations.filter(isOpenInvitation).length} />
+      <OpenInvitationList invitations={invitations} />
     </div>
   );
 }

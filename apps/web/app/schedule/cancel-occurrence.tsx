@@ -1,6 +1,9 @@
 import type { ReactNode } from "react";
 import { useState } from "react";
 
+import { CalendarX2 } from "lucide-react";
+
+import { buttonClass, fieldClass, labelClass, noticeClass } from "../components/ui/styles";
 import { cancelOccurrence } from "./schedule-actions";
 import type { ApiSender } from "./schedule-actions";
 
@@ -45,10 +48,11 @@ export function CancelOccurrence({
   if (!open) {
     return (
       <button
-        className="inline-flex min-h-11 items-center justify-center rounded-lg border border-destructive px-4 py-2 text-sm font-semibold text-destructive hover:bg-muted"
+        className={buttonClass("danger", "md", "w-full sm:w-auto")}
         onClick={() => setOpen(true)}
         type="button"
       >
+        <CalendarX2 aria-hidden="true" className="-ml-1 size-4" />
         Cancel this date
       </button>
     );
@@ -57,18 +61,23 @@ export function CancelOccurrence({
   return (
     <form
       aria-label={`Cancel ${eventTitle} on this date`}
-      className="space-y-3"
+      className="space-y-4 rounded-xl border border-danger/25 bg-danger-soft/40 p-4"
       noValidate
       onSubmit={(event) => void confirm(event)}
     >
-      <p className="text-sm text-muted-foreground">
-        Only this date is cancelled. The rest of the series stays on the schedule, and families see
-        the reason.
-      </p>
-      <label className="block text-sm font-semibold">
+      <div>
+        <p className="text-[0.9375rem] font-semibold text-danger">
+          Cancel {eventTitle} on this date?
+        </p>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Only this date is cancelled. The rest of the series stays on the schedule, and families
+          see the reason.
+        </p>
+      </div>
+      <label className={labelClass}>
         Reason
         <textarea
-          className="mt-1 block w-full rounded-lg border border-input bg-background px-3 py-2 text-base"
+          className={fieldClass}
           disabled={saving}
           maxLength={500}
           name="reason"
@@ -78,20 +87,24 @@ export function CancelOccurrence({
         />
       </label>
       {failure === undefined ? null : (
-        <p className="text-sm font-semibold text-destructive" role="alert">
+        <p className={noticeClass.error} role="alert">
           {failure}
         </p>
       )}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
         <button
-          className="inline-flex min-h-11 items-center justify-center rounded-lg bg-destructive px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-60"
+          className={buttonClass(
+            "primary",
+            "md",
+            "bg-danger shadow-none hover:bg-danger/90 active:bg-danger/85",
+          )}
           disabled={saving}
           type="submit"
         >
           {saving ? "Cancelling…" : "Confirm cancellation"}
         </button>
         <button
-          className="inline-flex min-h-11 items-center justify-center rounded-lg border border-border px-4 py-2 text-sm font-semibold hover:bg-muted"
+          className={buttonClass("secondary", "md")}
           disabled={saving}
           onClick={() => {
             setOpen(false);

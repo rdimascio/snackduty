@@ -42,7 +42,7 @@ const ROLE_VIEWS: readonly RoleView[] = [
     role: "head-coach",
     title: "owner",
     shows: {
-      "/app": [FALCONS.name, "Avery Scenario", "Casey Scenario"],
+      "/app": [FALCONS.name, "Next up", "Your jobs", "Avery Scenario", "Casey Scenario"],
       "/app/team": ["Owner", "Send invitation", "Make Max Member a co-coach", "Create a season"],
       ...coachShows,
     },
@@ -64,7 +64,7 @@ const ROLE_VIEWS: readonly RoleView[] = [
     role: "parent",
     title: "guardian of two",
     shows: {
-      "/app": [FALCONS.name, "Avery Scenario", "Blake Scenario"],
+      "/app": [FALCONS.name, "Next up", "Snacks", "Avery Scenario", "Blake Scenario"],
       "/app/team": ["Adult member", "Calendar feed"],
       "/app/roster": ["your children", "Avery Scenario", "Blake Scenario"],
       "/app/schedule": ["Practice"],

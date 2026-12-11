@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
 
 import type { PageDef } from "@lesto/web";
+import { TriangleAlert } from "lucide-react";
 
+import { linkClass } from "../../../components/ui/styles";
 import { REEL_MEDIA_ORIGIN } from "../../../server/content-security-policy";
 
 const REEL_MEDIA_HOST = new URL(REEL_MEDIA_ORIGIN).host;
@@ -67,36 +69,36 @@ const sections: readonly PolicySection[] = [
 
 function PrivacyPage(): ReactNode {
   return (
-    <article className="mx-auto max-w-3xl px-5 py-16 lg:py-24">
+    <article className="mx-auto max-w-[65ch] px-4 py-14 sm:px-6 sm:py-20">
       <p
-        className="mb-8 rounded-xl border border-dashed border-border bg-accent p-4 text-sm font-semibold"
+        className="mb-8 flex items-start gap-2.5 rounded-xl bg-warning-soft px-3.5 py-3 text-sm font-medium text-warning"
         role="note"
       >
+        <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" strokeWidth={2} />
         Draft. This policy has not had a legal review yet.
       </p>
-      <h1 className="text-4xl font-black tracking-tight">Privacy policy</h1>
-      <p className="mt-4 text-muted-foreground">
+      <h1 className="font-display text-[1.75rem] font-bold leading-tight tracking-tight sm:text-[2.5rem]">
+        Privacy policy
+      </h1>
+      <p className="mt-4 text-[1.0625rem] leading-7 text-muted-foreground">
         Snackday helps youth sports teams run their season. This page says what we keep, why, and
         how you erase it.
       </p>
       {sections.map((section) => (
-        <section className="mt-10" key={section.heading}>
-          <h2 className="text-xl font-bold">{section.heading}</h2>
-          <ul className="mt-3 list-disc space-y-2 pl-5 text-muted-foreground">
+        <section className="mt-10 border-t border-border pt-8" key={section.heading}>
+          <h2 className="font-display text-lg font-bold tracking-tight">{section.heading}</h2>
+          <ul className="mt-3 list-disc space-y-2.5 pl-5 text-[0.9375rem] leading-7 text-foreground/85 marker:text-primary">
             {section.points.map((point) => (
               <li key={point}>{point}</li>
             ))}
           </ul>
         </section>
       ))}
-      <section className="mt-10">
-        <h2 className="text-xl font-bold">Contact</h2>
-        <p className="mt-3 text-muted-foreground">
+      <section className="mt-10 rounded-2xl border border-border bg-card p-5 shadow-card sm:p-6">
+        <h2 className="font-display text-lg font-bold tracking-tight">Contact</h2>
+        <p className="mt-2 text-[0.9375rem] leading-7 text-muted-foreground">
           Questions, or a request to see, correct or erase data? Email{" "}
-          <a
-            className="font-semibold text-primary underline"
-            href={`mailto:${PRIVACY_CONTACT_EMAIL}`}
-          >
+          <a className={linkClass} href={`mailto:${PRIVACY_CONTACT_EMAIL}`}>
             {PRIVACY_CONTACT_EMAIL}
           </a>
           .

@@ -3,6 +3,8 @@ import type { ReactNode } from "react";
 import type { Context, PageDef } from "@lesto/web";
 
 import { EmptyState } from "../../../../components/states/empty-state";
+import { Avatar } from "../../../../components/ui/avatar";
+import { PageHeader } from "../../../../components/ui/page-header";
 import { appServices } from "../../../../lib/server/app-services";
 import { lessonServicesFrom } from "../../../../lessons/lessons";
 import { loadPlayerCardPage } from "../../../../roster/player-card-data";
@@ -34,8 +36,7 @@ function PlayerCardPage(data: PlayerCardPageData): ReactNode {
   if (data.state === "signed-out") {
     return (
       <div>
-        <p className="text-sm font-bold text-primary">Player card</p>
-        <h1 className="mt-1 text-3xl font-black tracking-tight sm:text-4xl">Player card</h1>
+        <PageHeader title="Player card" />
         <div className="mt-8">
           <EmptyState
             description="Player cards are private to a child's guardians and coaches, so nothing is shown until you sign in."
@@ -47,26 +48,34 @@ function PlayerCardPage(data: PlayerCardPageData): ReactNode {
   }
 
   return (
-    <div>
+    <div className="max-w-2xl">
       <a
-        className="text-sm font-semibold text-muted-foreground hover:text-foreground"
+        className="inline-flex min-h-9 items-center text-sm font-semibold text-muted-foreground hover:text-foreground"
         href={data.rosterHref}
       >
         ← Back to the {data.teamName} roster
       </a>
-      <p className="mt-4 text-sm font-bold text-primary">Player card</p>
-      <h1 className="mt-1 text-3xl font-black tracking-tight sm:text-4xl">{data.player.label}</h1>
-      <p className="mt-2 text-muted-foreground">{data.teamName}</p>
-      <section
-        aria-label="Player card"
-        className="mt-8 max-w-2xl rounded-2xl border border-border bg-card p-5 shadow-sm"
-      >
-        <PlayerCardList players={[data.player]} />
-        {data.player.areas.length === 0 ? (
-          <p className="mt-3 text-sm text-muted-foreground">
-            No drills or lessons are scored yet. Ratings fill in as this player trains.
-          </p>
-        ) : null}
+      <header className="mt-3 flex items-center gap-4">
+        <Avatar className="size-16 text-lg" name={data.player.label} size="lg" />
+        <div className="min-w-0">
+          <p className="truncate text-sm font-medium text-muted-foreground">{data.teamName}</p>
+          <h1 className="mt-0.5 break-words font-display text-[1.75rem] font-bold leading-tight tracking-tight sm:text-[2rem]">
+            {data.player.label}
+          </h1>
+          {data.age === undefined ? null : (
+            <p className="mt-1 text-[0.9375rem] tabular-nums text-muted-foreground">
+              Age {data.age}
+            </p>
+          )}
+        </div>
+      </header>
+      <section aria-label="Player card" className="mt-6">
+        <PlayerCardList players={[data.player]} showName={false} />
+        <p className="mt-3 text-[0.8125rem] leading-5 text-muted-foreground">
+          {data.player.areas.length === 0
+            ? "No drills or lessons are scored yet. Ratings fill in as this player trains."
+            : "Ratings grow as this player finishes drills and lessons."}
+        </p>
       </section>
     </div>
   );

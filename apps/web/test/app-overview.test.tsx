@@ -306,6 +306,7 @@ describe("/app overview loader", () => {
     const withoutSeason = await loadOverview(cookie);
     expect(withoutSeason).toEqual({
       state: "team",
+      firstName: "Development",
       teamName: "T-Ball Tigers",
       seasonLabel: undefined,
       roster: [],

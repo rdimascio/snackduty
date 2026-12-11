@@ -314,8 +314,8 @@ describe("/app/roster page", () => {
     }
     expect(html).toContain("Alex Guardian");
     expect(html).toContain("(caregiver)");
-    expect(html).toContain("Guardian invitations: 1 invited");
-    expect(html).toContain("Guardian invitations: none sent");
+    expect(html).toContain('<span class="sr-only">Guardian invitations: </span>');
+    expect(html.match(/>1 invited<\/span>/gu)).toHaveLength(1);
     // The leading space matters: random hex ids such as `season_71cbadad` contain "dad".
     expect(html).not.toContain(" dad");
     expect(html).not.toContain("rowan-dad@example.test");

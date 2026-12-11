@@ -1,6 +1,14 @@
 import type { FormEvent, ReactNode } from "react";
 import { useState } from "react";
 
+import { Check, ChevronRight, MapPin, Plus } from "lucide-react";
+
+import { Avatar } from "../components/ui/avatar";
+import { DateTile } from "../components/ui/date-tile";
+import { SectionHeading } from "../components/ui/page-header";
+import { buttonClass, cardClass, noticeClass, pillClass } from "../components/ui/styles";
+import type { PillTone } from "../components/ui/styles";
+import { cn } from "../lib/utils";
 import { fetchTransport, myDuties, openSlotCount, performDutyAction } from "./duties-model";
 import type {
   DutiesBoardProps,
@@ -37,12 +45,17 @@ function reloadPage(): void {
   window.location.reload();
 }
 
-const primaryButton =
-  "inline-flex min-h-10 items-center justify-center rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60";
-const secondaryButton =
-  "inline-flex min-h-10 items-center justify-center rounded-lg border border-border bg-card px-4 py-2 text-sm font-semibold text-card-foreground shadow-sm hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60";
-const fieldClass =
-  "mt-1 block w-full rounded-lg border border-input bg-background px-3 py-2 text-sm";
+const compactFieldClass =
+  "block min-h-9 w-full min-w-0 rounded-lg border border-input bg-card px-2.5 py-1.5 text-sm text-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/25 disabled:bg-muted disabled:opacity-70";
+
+const formFieldClass =
+  "mt-1.5 block min-h-10 w-full rounded-xl border border-input bg-card px-3 py-2 text-base text-foreground placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/25 disabled:bg-muted disabled:opacity-70 sm:text-sm";
+
+const formLabelClass = "block text-[0.8125rem] font-medium text-foreground";
+
+const cardInset = "px-4 sm:px-5";
+
+const KIND_TONES: Record<string, PillTone> = { game: "game", practice: "green" };
 
 function occurrenceAnchor(occurrenceId: string): string {
   return `duty-occurrence-${occurrenceId}`;
@@ -54,6 +67,11 @@ function kindLabel(kind: string): string {
   return "Event";
 }
 
+function openSlotsLabel(count: number): string {
+  if (count === 0) return "No open slots";
+  return count === 1 ? "1 open slot" : `${count} open slots`;
+}
+
 function MyDutiesSection({
   occurrences,
   viewerPersonId,
@@ -63,34 +81,41 @@ function MyDutiesSection({
 }): ReactNode {
   const mine = myDuties(occurrences, viewerPersonId);
   return (
-    <section
-      aria-labelledby="my-duties-title"
-      className="rounded-2xl border border-border bg-card p-5 shadow-sm"
-    >
-      <h2 className="text-xl font-bold" id="my-duties-title">
+    <section aria-labelledby="my-duties-title" className={cn(cardClass, "p-4 sm:p-5")}>
+      <h2 className="font-display text-lg font-bold tracking-tight" id="my-duties-title">
         My duties
       </h2>
       {mine.length === 0 ? (
-        <p className="mt-2 text-sm text-muted-foreground">
+        <p className="mt-1 text-sm text-muted-foreground">
           You hold no upcoming duties. Claim an open slot below to help the team.
         </p>
       ) : (
-        <ul aria-label="My duties" className="mt-3 divide-y divide-border">
+        <ul aria-label="My duties" className="mt-3 space-y-2">
           {mine.map((duty) => (
-            <li
-              className="flex flex-wrap items-baseline justify-between gap-2 py-2"
-              key={duty.slotId}
-            >
+            <li key={duty.slotId}>
               <a
-                className="font-semibold text-primary underline-offset-4 hover:underline"
+                className="group flex items-center gap-3 rounded-xl bg-sun/30 p-2 pr-3 transition-colors hover:bg-sun/45"
                 href={`#${occurrenceAnchor(duty.occurrenceId)}`}
               >
-                {duty.label}
+                <DateTile
+                  className="w-12 py-1"
+                  localDate={duty.localDate}
+                  tone={duty.cancelled ? "muted" : "default"}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[0.9375rem] font-semibold text-foreground">
+                    {duty.label}
+                  </span>
+                  <span className="mt-0.5 block text-[0.8125rem] leading-5 text-muted-foreground">
+                    <span className="tabular-nums">{duty.timeRange}</span> · {duty.title}
+                  </span>
+                </span>
+                {duty.cancelled ? <span className={pillClass("red")}>Cancelled</span> : null}
+                <ChevronRight
+                  aria-hidden="true"
+                  className="size-4 shrink-0 text-sun-foreground/60 transition-transform group-hover:translate-x-0.5"
+                />
               </a>
-              <span className="text-sm text-muted-foreground">
-                {duty.title} · {duty.whenLabel}
-                {duty.cancelled ? " · Cancelled" : ""}
-              </span>
             </li>
           ))}
         </ul>
@@ -125,12 +150,12 @@ function AssignForm({
   return (
     <form
       aria-label={`Assign ${slot.label}`}
-      className="flex flex-wrap items-end gap-2"
+      className="mt-3 flex items-center gap-2 sm:max-w-md"
       onSubmit={submit}
     >
-      <label className="text-xs font-semibold text-muted-foreground">
-        Assign an adult
-        <select className={fieldClass} disabled={disabled} name="assigneePersonId">
+      <label className="flex min-w-0 flex-1 items-center gap-2 text-[0.8125rem] text-muted-foreground">
+        <span className="shrink-0">Assign an adult</span>
+        <select className={compactFieldClass} disabled={disabled} name="assigneePersonId">
           {candidates.map((adult) => (
             <option key={adult.personId} value={adult.personId}>
               {adult.displayName}
@@ -138,10 +163,45 @@ function AssignForm({
           ))}
         </select>
       </label>
-      <button className={secondaryButton} disabled={disabled} type="submit">
+      <button
+        className={buttonClass("secondary", "sm", "shrink-0")}
+        disabled={disabled}
+        type="submit"
+      >
         Assign
       </button>
     </form>
+  );
+}
+
+function SlotHolder({
+  open,
+  mine,
+  locked,
+  slot,
+}: {
+  open: boolean;
+  mine: boolean;
+  locked: boolean;
+  slot: DutySlotView;
+}): ReactNode {
+  if (open) {
+    return <span className={pillClass(locked ? "neutral" : "amber")}>Open</span>;
+  }
+  if (mine) {
+    return (
+      <span className={pillClass("sun")}>
+        <Check aria-hidden="true" className="size-3.5" strokeWidth={2.5} />
+        Claimed by you
+      </span>
+    );
+  }
+  const name = slot.assignee?.displayName || "a team adult";
+  return (
+    <span className="flex min-w-0 items-center gap-2">
+      <Avatar className="size-6 text-[0.625rem]" name={name} size="sm" />
+      <span className="truncate text-sm text-muted-foreground">{`Claimed by ${name}`}</span>
+    </span>
   );
 }
 
@@ -168,37 +228,27 @@ function SlotRow({
 
   return (
     <li
-      className={
-        open && !locked
-          ? "rounded-xl border-2 border-dashed border-primary bg-accent/40 p-4"
-          : "rounded-xl border border-border bg-background p-4"
-      }
+      className={cn(cardInset, "py-3.5", open && !locked && "bg-warning-soft/25")}
       data-slot-state={open ? "open" : mine ? "mine" : "taken"}
     >
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="font-bold">{slot.label}</p>
-          {slot.instructions === undefined ? null : (
-            <p className="mt-1 text-sm text-muted-foreground">{slot.instructions}</p>
-          )}
-          <p className="mt-2 text-sm">
-            {open ? (
-              <span className="inline-flex rounded-full bg-primary px-2.5 py-0.5 text-xs font-bold text-primary-foreground">
-                Open
-              </span>
-            ) : mine ? (
-              <span className="font-semibold text-primary">Claimed by you</span>
-            ) : (
-              <span className="text-muted-foreground">
-                {`Claimed by ${slot.assignee?.displayName || "a team adult"}`}
-              </span>
-            )}
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="text-[0.9375rem] font-semibold leading-snug text-foreground">
+            {slot.label}
           </p>
+          {slot.instructions === undefined ? null : (
+            <p className="mt-0.5 text-[0.8125rem] leading-5 text-muted-foreground">
+              {slot.instructions}
+            </p>
+          )}
+          <div className="mt-2 flex">
+            <SlotHolder locked={locked} mine={mine} open={open} slot={slot} />
+          </div>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex shrink-0 items-center">
           {open ? (
             <button
-              className={primaryButton}
+              className={buttonClass("primary", "sm")}
               disabled={disabled}
               onClick={() => void controls.run({ kind: "claim", occurrenceId, slotId: slot.id })}
               type="button"
@@ -208,7 +258,7 @@ function SlotRow({
           ) : null}
           {mine ? (
             <button
-              className={secondaryButton}
+              className={buttonClass("secondary", "sm")}
               disabled={disabled}
               onClick={() => void controls.run({ kind: "release", occurrenceId, slotId: slot.id })}
               type="button"
@@ -218,7 +268,7 @@ function SlotRow({
           ) : null}
           {canManage && !open && !mine ? (
             <button
-              className={secondaryButton}
+              className={buttonClass("ghost", "sm", "text-muted-foreground hover:text-foreground")}
               disabled={disabled}
               onClick={() =>
                 void controls.run({
@@ -236,15 +286,13 @@ function SlotRow({
         </div>
       </div>
       {canManage && !locked ? (
-        <div className="mt-3 border-t border-border pt-3">
-          <AssignForm
-            adults={adults}
-            disabled={disabled}
-            occurrenceId={occurrenceId}
-            run={controls.run}
-            slot={slot}
-          />
-        </div>
+        <AssignForm
+          adults={adults}
+          disabled={disabled}
+          occurrenceId={occurrenceId}
+          run={controls.run}
+          slot={slot}
+        />
       ) : null}
     </li>
   );
@@ -276,17 +324,24 @@ function AddSlotForm({
   }
 
   return (
-    <details className="mt-4 rounded-xl border border-border p-4">
-      <summary className="cursor-pointer text-sm font-semibold">Add a duty slot</summary>
+    <details className={cn("group border-t border-border py-2.5", cardInset)}>
+      <summary className="-mx-2 inline-flex cursor-pointer list-none items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-semibold text-muted-foreground hover:bg-muted hover:text-foreground">
+        <Plus
+          aria-hidden="true"
+          className="size-4 transition-transform group-open:rotate-45"
+          strokeWidth={2.25}
+        />
+        Add a duty slot
+      </summary>
       <form
         aria-label="Add a duty slot"
-        className="mt-3 grid gap-3 sm:grid-cols-[1fr_2fr_auto] sm:items-end"
+        className="mt-2 grid gap-3 pb-2 sm:grid-cols-[1fr_1.6fr_auto] sm:items-end"
         onSubmit={(event) => void submit(event)}
       >
-        <label className="text-xs font-semibold text-muted-foreground">
+        <label className={formLabelClass}>
           Duty
           <input
-            className={fieldClass}
+            className={formFieldClass}
             disabled={disabled}
             maxLength={120}
             name="label"
@@ -295,10 +350,10 @@ function AddSlotForm({
             type="text"
           />
         </label>
-        <label className="text-xs font-semibold text-muted-foreground">
+        <label className={formLabelClass}>
           Instructions (optional)
           <input
-            className={fieldClass}
+            className={formFieldClass}
             disabled={disabled}
             maxLength={2000}
             name="instructions"
@@ -306,12 +361,36 @@ function AddSlotForm({
             type="text"
           />
         </label>
-        <button className={primaryButton} disabled={disabled} type="submit">
+        <button
+          className={buttonClass("secondary", "md", "min-h-10")}
+          disabled={disabled}
+          type="submit"
+        >
           Add slot
         </button>
       </form>
     </details>
   );
+}
+
+function OccurrenceStatus({
+  occurrence,
+  open,
+}: {
+  occurrence: DutyOccurrenceView;
+  open: number;
+}): ReactNode {
+  if (occurrence.cancelled) return <span className={pillClass("red")}>Cancelled</span>;
+  if (open > 0) return <span className={pillClass("amber")}>{`${open} open`}</span>;
+  if (occurrence.slots.length > 0) {
+    return (
+      <span className={pillClass("green")}>
+        <Check aria-hidden="true" className="size-3.5" strokeWidth={2.5} />
+        All covered
+      </span>
+    );
+  }
+  return null;
 }
 
 function OccurrenceCard({
@@ -325,41 +404,56 @@ function OccurrenceCard({
 }): ReactNode {
   const notice = controls.notices[occurrence.id];
   const open = occurrence.slots.filter((slot) => slot.assignee === undefined).length;
+  const saving = controls.pendingOccurrenceId === occurrence.id;
+  const hasFooter = notice !== undefined || saving;
   return (
     <li
       aria-labelledby={`${occurrenceAnchor(occurrence.id)}-title`}
-      className="rounded-2xl border border-border bg-card p-5 shadow-sm"
+      className={cn(
+        cardClass,
+        "scroll-mt-24 overflow-hidden",
+        occurrence.cancelled && "bg-card/70",
+      )}
       id={occurrenceAnchor(occurrence.id)}
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-            {kindLabel(occurrence.kind)}
-          </p>
-          <h3 className="text-lg font-bold" id={`${occurrenceAnchor(occurrence.id)}-title`}>
+      <div className={cn("flex items-start gap-3 py-4 sm:gap-4 sm:py-5", cardInset)}>
+        <DateTile
+          localDate={occurrence.localDate}
+          tone={occurrence.cancelled ? "muted" : "default"}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start justify-between gap-2">
+            <p
+              className={cn(
+                "pt-0.5 text-sm font-semibold tabular-nums",
+                occurrence.cancelled ? "text-muted-foreground line-through" : "text-foreground",
+              )}
+            >
+              {occurrence.timeRange}
+            </p>
+            <OccurrenceStatus occurrence={occurrence} open={open} />
+          </div>
+          <h3
+            className="mt-1 break-words text-[1.0625rem] font-semibold leading-snug"
+            id={`${occurrenceAnchor(occurrence.id)}-title`}
+          >
             {occurrence.title}
           </h3>
-          <p className="text-sm text-muted-foreground">
-            {occurrence.whenLabel}
-            {occurrence.location === undefined ? "" : ` · ${occurrence.location}`}
-          </p>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
+            <span className={pillClass(KIND_TONES[occurrence.kind] ?? "neutral")}>
+              {kindLabel(occurrence.kind)}
+            </span>
+            {occurrence.location === undefined ? null : (
+              <span className="flex min-w-0 items-start gap-1.5 break-words">
+                <MapPin aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+                {occurrence.location}
+              </span>
+            )}
+          </div>
         </div>
-        {occurrence.cancelled ? (
-          <span className="rounded-full bg-muted px-3 py-1 text-xs font-bold text-destructive">
-            Cancelled
-          </span>
-        ) : open > 0 ? (
-          <span className="rounded-full bg-accent px-3 py-1 text-xs font-bold text-accent-foreground">
-            {open === 1 ? "1 open slot" : `${open} open slots`}
-          </span>
-        ) : occurrence.slots.length > 0 ? (
-          <span className="rounded-full bg-muted px-3 py-1 text-xs font-bold text-muted-foreground">
-            All covered
-          </span>
-        ) : null}
       </div>
       {occurrence.slots.length === 0 ? (
-        <p className="mt-4 text-sm text-muted-foreground">
+        <p className={cn("border-t border-border py-3.5 text-sm text-muted-foreground", cardInset)}>
           {occurrence.cancelled
             ? "This event is cancelled, so it needs no duties."
             : board.canManage
@@ -367,7 +461,10 @@ function OccurrenceCard({
               : "No duties are listed for this event yet."}
         </p>
       ) : (
-        <ul aria-label={`Duties for ${occurrence.title}`} className="mt-4 space-y-3">
+        <ul
+          aria-label={`Duties for ${occurrence.title}`}
+          className="divide-y divide-border border-t border-border"
+        >
           {occurrence.slots.map((slot) => (
             <SlotRow
               adults={board.adults}
@@ -382,27 +479,31 @@ function OccurrenceCard({
           ))}
         </ul>
       )}
-      {notice === undefined ? null : (
-        <p
-          className={
-            notice.ok
-              ? "mt-3 text-sm font-semibold text-primary"
-              : "mt-3 text-sm font-semibold text-destructive"
-          }
-          role={notice.ok ? "status" : "alert"}
-        >
-          {notice.message}
-        </p>
-      )}
-      {notice?.stale === true ? (
-        <button className={`${secondaryButton} mt-2`} onClick={controls.reload} type="button">
-          Reload the list
-        </button>
-      ) : null}
-      {controls.pendingOccurrenceId === occurrence.id ? (
-        <p aria-live="polite" className="mt-3 text-sm text-muted-foreground" role="status">
-          Saving…
-        </p>
+      {hasFooter ? (
+        <div className={cn("space-y-2 border-t border-border py-3", cardInset)}>
+          {notice === undefined ? null : (
+            <p
+              className={notice.ok ? noticeClass.ok : noticeClass.error}
+              role={notice.ok ? "status" : "alert"}
+            >
+              {notice.message}
+            </p>
+          )}
+          {notice?.stale === true ? (
+            <button
+              className={buttonClass("secondary", "sm")}
+              onClick={controls.reload}
+              type="button"
+            >
+              Reload the list
+            </button>
+          ) : null}
+          {saving ? (
+            <p aria-live="polite" className="text-sm text-muted-foreground" role="status">
+              Saving…
+            </p>
+          ) : null}
+        </div>
       ) : null}
       {board.canManage && !occurrence.cancelled ? (
         <AddSlotForm controls={controls} occurrenceId={occurrence.id} />
@@ -423,15 +524,12 @@ function BoardView({
     <div className="space-y-8">
       <MyDutiesSection occurrences={board.occurrences} viewerPersonId={board.viewerPersonId} />
       <section aria-labelledby="upcoming-duties-title">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="text-xl font-bold" id="upcoming-duties-title">
-            Upcoming events
-          </h2>
-          <p className="text-sm text-muted-foreground">
-            {open === 0 ? "No open slots" : open === 1 ? "1 open slot" : `${open} open slots`}
-          </p>
-        </div>
-        <ol className="mt-4 space-y-4">
+        <SectionHeading
+          id="upcoming-duties-title"
+          meta={<span className="tabular-nums">{openSlotsLabel(open)}</span>}
+          title="Upcoming events"
+        />
+        <ol className="mt-4 space-y-3">
           {board.occurrences.map((occurrence) => (
             <OccurrenceCard
               board={board}

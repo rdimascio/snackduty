@@ -15,6 +15,8 @@ export interface DutyOccurrenceView {
   readonly title: string;
   readonly kind: string;
   readonly whenLabel: string;
+  readonly localDate: string;
+  readonly timeRange: string;
   readonly location?: string;
   readonly cancelled: boolean;
   readonly slots: readonly DutySlotView[];
@@ -39,6 +41,8 @@ export interface MyDuty {
   readonly label: string;
   readonly title: string;
   readonly whenLabel: string;
+  readonly localDate: string;
+  readonly timeRange: string;
   readonly cancelled: boolean;
 }
 
@@ -74,6 +78,8 @@ export function myDuties(
         label: slot.label,
         title: occurrence.title,
         whenLabel: occurrence.whenLabel,
+        localDate: occurrence.localDate,
+        timeRange: occurrence.timeRange,
         cancelled: occurrence.cancelled,
       })),
   );

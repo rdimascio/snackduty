@@ -1,12 +1,15 @@
 import type { ReactNode } from "react";
 
 import type { Context, PageDef } from "@lesto/web";
+import { CircleCheck } from "lucide-react";
 
-import { Brand } from "../../components/brand";
-import { EmptyState } from "../../components/states/empty-state";
+import { BrandMark } from "../../components/brand";
+import { ButtonLink } from "../../components/ui/button";
+import { cardClass } from "../../components/ui/styles";
 import EmailSignIn from "../../islands/email-sign-in";
 import { appServices } from "../../lib/server/app-services";
 import { authenticatedAdult } from "../../lib/server/identity";
+import { cn } from "../../lib/utils";
 
 type SignInData = { readonly signedIn: boolean };
 
@@ -18,33 +21,58 @@ const load = async (c: Context<"/sign-in">): Promise<SignInData> => {
   return { signedIn: identity !== undefined };
 };
 
+function SignedIn(): ReactNode {
+  return (
+    <div className="text-center">
+      <span className="mx-auto grid size-12 place-items-center rounded-full bg-success-soft text-success">
+        <CircleCheck aria-hidden="true" className="size-6" strokeWidth={2} />
+      </span>
+      <h2 className="mt-4 text-[1.0625rem] font-semibold">You are signed in</h2>
+      <p className="mt-1 text-[0.9375rem] leading-6 text-muted-foreground">
+        This browser already has a Snackday session.
+      </p>
+      <ButtonLink className="mt-6 w-full" href="/app">
+        Go to your teams
+      </ButtonLink>
+    </div>
+  );
+}
+
 function SignInPage(data: SignInData): ReactNode {
   return (
-    <main className="mx-auto max-w-2xl px-5 py-16 lg:py-24" id="main-content" tabIndex={-1}>
-      <div className="mb-10 flex justify-center">
-        <Brand />
+    <main
+      className="flex min-h-dvh flex-col items-center justify-center px-4 py-12 sm:py-16"
+      id="main-content"
+      tabIndex={-1}
+    >
+      <div className="w-full max-w-sm">
+        <a aria-label="Snackday home" className="mx-auto block w-fit rounded-xl" href="/">
+          <BrandMark className="size-12" />
+        </a>
+        <h1 className="mt-5 text-center font-display text-[1.75rem] font-bold leading-tight tracking-tight">
+          Sign in to Snackday
+        </h1>
+        <p className="mt-1.5 text-center text-[0.9375rem] text-muted-foreground">
+          We email you a link. No password needed.
+        </p>
+        <div className={cn(cardClass, "mt-7 p-5 sm:p-6")}>
+          {data.signedIn ? (
+            <SignedIn />
+          ) : (
+            <>
+              <EmailSignIn />
+              <noscript>
+                <p className="mt-4 text-center text-sm text-muted-foreground">
+                  Sign-in needs JavaScript. Turn it on and reload this page.
+                </p>
+              </noscript>
+            </>
+          )}
+        </div>
+        <p className="mt-6 text-center text-[0.8125rem] leading-5 text-muted-foreground">
+          First time here? The same link sets up your account. Snackday is for adults only.
+        </p>
       </div>
-      <h1 className="mb-8 text-center text-3xl font-black tracking-tight sm:text-4xl">Sign in</h1>
-      {data.signedIn ? (
-        <EmptyState
-          action={
-            <a className="font-semibold text-primary underline" href="/app">
-              Go to your teams
-            </a>
-          }
-          description="This browser already has a Snackday session."
-          title="You are signed in"
-        />
-      ) : (
-        <>
-          <EmailSignIn />
-          <noscript>
-            <p className="mt-6 text-center text-sm text-muted-foreground">
-              Sign-in needs JavaScript. Turn it on and reload this page.
-            </p>
-          </noscript>
-        </>
-      )}
     </main>
   );
 }

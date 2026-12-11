@@ -557,8 +557,8 @@ async function verifySignedInAppPage(base: string, cookie: string): Promise<void
   const rendered = html.replaceAll("<!-- -->", "");
   ensure(
     step,
-    rendered.includes("Team overview"),
-    "signed-in /app is missing the team overview heading",
+    rendered.includes("Home — Snackday"),
+    "signed-in /app is missing the Home page title",
   );
   for (const name of REAL_NAMES) {
     ensure(step, rendered.includes(name), `signed-in /app HTML is missing "${name}"`);
