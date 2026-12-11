@@ -32,11 +32,11 @@ export const SLOTS = {
 } as const;
 
 export const APP_SECTIONS = [
-  { path: "/app", label: "Overview" },
-  { path: "/app/team", label: "Team" },
-  { path: "/app/roster", label: "Roster" },
+  { path: "/app", label: "Home" },
   { path: "/app/schedule", label: "Schedule" },
   { path: "/app/duties", label: "Duties" },
+  { path: "/app/roster", label: "Roster" },
+  { path: "/app/team", label: "Team" },
   { path: "/app/account", label: "Account" },
 ] as const;
 

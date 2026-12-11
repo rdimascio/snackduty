@@ -4,36 +4,50 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --radius: 0.75rem;
-  --background: oklch(0.985 0.012 91);
-  --foreground: oklch(0.22 0.035 151);
+  --radius: 0.875rem;
+  --background: oklch(0.975 0.004 100);
+  --foreground: oklch(0.22 0.018 255);
   --card: oklch(1 0 0);
-  --card-foreground: oklch(0.22 0.035 151);
+  --card-foreground: oklch(0.22 0.018 255);
   --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.22 0.035 151);
-  --primary: oklch(0.49 0.15 151);
-  --primary-foreground: oklch(0.99 0.01 91);
-  --secondary: oklch(0.93 0.035 91);
-  --secondary-foreground: oklch(0.25 0.04 151);
-  --muted: oklch(0.95 0.018 91);
-  --muted-foreground: oklch(0.49 0.035 151);
-  --accent: oklch(0.93 0.075 105);
-  --accent-foreground: oklch(0.31 0.08 135);
-  --destructive: oklch(0.55 0.21 28);
-  --border: oklch(0.88 0.025 91);
-  --input: oklch(0.88 0.025 91);
-  --ring: oklch(0.58 0.17 151);
-  --sidebar: oklch(0.97 0.018 91);
-  --sidebar-foreground: oklch(0.22 0.035 151);
-  --sidebar-primary: oklch(0.49 0.15 151);
-  --sidebar-primary-foreground: oklch(0.99 0.01 91);
-  --sidebar-accent: oklch(0.91 0.055 105);
-  --sidebar-accent-foreground: oklch(0.26 0.06 143);
-  --sidebar-border: oklch(0.86 0.03 91);
-  --sidebar-ring: oklch(0.58 0.17 151);
-  --shadow-soft: 0 18px 50px oklch(0.28 0.04 151 / 10%);
-  --font-sans: "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif;
-  --font-display: "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif;
+  --popover-foreground: oklch(0.22 0.018 255);
+  --primary: oklch(0.52 0.14 152);
+  --primary-foreground: oklch(0.995 0.004 100);
+  --secondary: oklch(0.955 0.005 255);
+  --secondary-foreground: oklch(0.27 0.018 255);
+  --muted: oklch(0.955 0.005 255);
+  --muted-foreground: oklch(0.5 0.016 255);
+  --accent: oklch(0.95 0.035 152);
+  --accent-foreground: oklch(0.36 0.1 152);
+  --destructive: oklch(0.55 0.2 27);
+  --border: oklch(0.915 0.006 255);
+  --input: oklch(0.87 0.008 255);
+  --ring: oklch(0.6 0.15 152);
+  --sidebar: oklch(1 0 0);
+  --sidebar-foreground: oklch(0.22 0.018 255);
+  --sidebar-primary: oklch(0.52 0.14 152);
+  --sidebar-primary-foreground: oklch(0.995 0.004 100);
+  --sidebar-accent: oklch(0.95 0.035 152);
+  --sidebar-accent-foreground: oklch(0.36 0.1 152);
+  --sidebar-border: oklch(0.915 0.006 255);
+  --sidebar-ring: oklch(0.6 0.15 152);
+  --success: oklch(0.52 0.14 152);
+  --success-soft: oklch(0.95 0.035 152);
+  --warning: oklch(0.5 0.11 65);
+  --warning-soft: oklch(0.96 0.06 88);
+  --danger: oklch(0.53 0.19 27);
+  --danger-soft: oklch(0.96 0.025 27);
+  --sun: oklch(0.86 0.16 90);
+  --sun-foreground: oklch(0.32 0.07 70);
+  --game: oklch(0.5 0.14 42);
+  --game-soft: oklch(0.955 0.03 50);
+  --shadow-soft: 0 1px 2px oklch(0.22 0.018 255 / 5%), 0 8px 24px -12px oklch(0.22 0.018 255 / 12%);
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-display:
+    ui-rounded, "SF Pro Rounded", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    sans-serif;
 }
 
 .dark {
@@ -96,6 +110,17 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-sun: var(--sun);
+  --color-sun-foreground: var(--sun-foreground);
+  --color-game: var(--game);
+  --color-game-soft: var(--game-soft);
+  --shadow-card: var(--shadow-soft);
   --font-sans: var(--font-sans);
   --font-display: var(--font-display);
   --shadow-xl: var(--shadow-soft);

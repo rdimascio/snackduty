@@ -1,70 +1,65 @@
 import type { ReactNode } from "react";
 
+import { CircleUserRound } from "lucide-react";
+
 import { Brand } from "../../components/brand";
 import TeamNavigation from "../../islands/team-navigation";
+import { ACCOUNT_HREF } from "../../team/navigation";
 
-function ProductNavigation(): ReactNode {
-  return <TeamNavigation />;
+function MobileTopBar(): ReactNode {
+  return (
+    <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-border bg-card/90 px-4 backdrop-blur-md lg:hidden">
+      <a aria-label="Snackday home" className="rounded-lg" href="/app">
+        <Brand />
+      </a>
+      <a
+        aria-label="Account"
+        className="grid size-10 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
+        href={ACCOUNT_HREF}
+      >
+        <CircleUserRound aria-hidden="true" className="size-6" strokeWidth={1.9} />
+      </a>
+    </header>
+  );
 }
 
-function ProductHeader(): ReactNode {
+function MobileTabBar(): ReactNode {
   return (
-    <header className="flex min-h-18 items-center justify-between border-b border-border bg-card px-5 lg:px-8">
-      <div className="lg:hidden">
-        <a aria-label="Snackday app overview" href="/app">
-          <Brand />
-        </a>
+    <div className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-card/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md lg:hidden">
+      <TeamNavigation variant="tabs" />
+    </div>
+  );
+}
+
+function Sidebar(): ReactNode {
+  return (
+    <aside className="sticky top-0 hidden h-dvh flex-col border-r border-sidebar-border bg-sidebar px-4 py-5 lg:flex">
+      <a aria-label="Snackday home" className="rounded-lg px-2" href="/app">
+        <Brand />
+      </a>
+      <div className="mt-8">
+        <TeamNavigation variant="sidebar" />
       </div>
-      <div className="hidden lg:block">
-        <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-          Team workspace
-        </p>
-        <p className="font-bold">Your team</p>
-      </div>
-      <details className="relative lg:hidden">
-        <summary className="cursor-pointer list-none rounded-lg border border-border px-4 py-2 font-semibold">
-          Workspace menu
-        </summary>
-        <div className="absolute right-0 top-12 z-20 w-64 rounded-xl border border-border bg-card p-3 shadow-lg">
-          <ProductNavigation />
-        </div>
-      </details>
-      <span className="hidden rounded-full bg-muted px-3 py-1.5 text-sm text-muted-foreground sm:inline">
-        Account setup pending
-      </span>
-    </header>
+    </aside>
   );
 }
 
 export default function AppLayout({ children }: { children: ReactNode }): ReactNode {
   return (
-    <div className="min-h-dvh bg-muted/40 lg:grid lg:grid-cols-[17rem_1fr]">
-      <aside className="hidden border-r border-sidebar-border bg-sidebar p-5 lg:flex lg:flex-col">
-        <a aria-label="Snackday app overview" href="/app">
-          <Brand />
-        </a>
-        <div className="mt-8 rounded-xl border border-sidebar-border bg-background p-3">
-          <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-            Team workspace
-          </p>
-          <p className="mt-1 font-bold">Your team</p>
-          <p className="text-sm text-muted-foreground">Season setup</p>
-        </div>
-        <div className="mt-6">
-          <ProductNavigation />
-        </div>
-        <div className="mt-auto border-t border-sidebar-border pt-5">
-          <p className="text-sm font-semibold">Account</p>
-          <p className="text-xs text-muted-foreground">Available after sign-in</p>
-        </div>
-      </aside>
+    <div className="min-h-dvh bg-background lg:grid lg:grid-cols-[15.5rem_minmax(0,1fr)]">
+      <Sidebar />
       <div className="min-w-0">
-        <ProductHeader />
+        <MobileTopBar />
         {/* Identity owns the future app/middleware.ts guard. This shell is not an authorization boundary. */}
-        <main className="mx-auto max-w-7xl p-5 lg:p-8" id="main-content" tabIndex={-1}>
+        <main
+          className="mx-auto w-full max-w-4xl px-4 pb-28 pt-6 sm:px-6 lg:px-10 lg:pb-16 lg:pt-10"
+          id="main-content"
+          tabIndex={-1}
+        >
           {children}
         </main>
       </div>
+      <MobileTabBar />
     </div>
   );
 }

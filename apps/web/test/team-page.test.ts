@@ -298,10 +298,10 @@ describe("/app/team page", () => {
     );
     expect([...hrefs]).toStrictEqual([
       "/app",
-      "/app/team",
-      "/app/roster",
       "/app/schedule",
       "/app/duties",
+      "/app/roster",
+      "/app/team",
       "/app/account",
     ]);
     for (const href of hrefs) {
