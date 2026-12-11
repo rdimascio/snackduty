@@ -286,7 +286,7 @@ describe(`csp: a ${LARGE_ROSTER_SIZE}-player roster streams past React's first c
         () => document.querySelector("main")?.innerHTML.length ?? 0,
       );
       expect(routeBytes).toBeGreaterThan(REACT_PROGRESSIVE_CHUNK_SIZE);
-      const roster = main(session.page).locator('section[aria-label="Roster"]');
+      const roster = main(session.page).locator('section[aria-labelledby="home-roster-title"]');
       for (let index = 0; index < LARGE_ROSTER_SIZE; index += 1) {
         expect(await roster.getByText(largeRosterPlayer(index), { exact: true }).count()).toBe(1);
       }
